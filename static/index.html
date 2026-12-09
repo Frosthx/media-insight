@@ -937,8 +937,8 @@
     const STATUS_MAP = {
       QUEUED: ["排队中", "st-warn"], FETCHING_META: ["获取信息", "st-run"],
       ENRICHING: ["补全上下文", "st-run"],
-      FETCHING_SUB: ["抓取字幕", "st-run"], TRANSCRIBING: ["本地ASR", "st-run"],
-      EXTRACTING_OCR: ["画面OCR", "st-ocr"], CLEANING: ["清洗字幕", "st-run"],
+      FETCHING_SUB: ["抓取字幕", "st-run"], TRANSCRIBING: ["本地转写中", "st-run"],
+      EXTRACTING_OCR: ["画面识别中", "st-run"], CLEANING: ["清洗字幕", "st-run"],
       RENDERING_PROMPT: ["渲染模板", "st-run"], SUMMARIZING: ["AI总结中", "st-run"],
       FINALIZING: ["整理归档", "st-run"], SUCCEEDED: ["已完成", "st-ok"],
       FAILED: ["失败", "st-err"], TIMED_OUT: ["超时", "st-err"],
@@ -1523,7 +1523,8 @@
           ${ins.value_score ? `<span class="badge st-run">★ ${esc(ins.value_score)}/10</span>` : ""}
           ${shortStyle ? `<span class="badge st-style" title="${esc(ins.content_style)}">${esc(shortStyle)}</span>` : ""}
         ` : "";
-        const srcBadge = sourceBadgeHtml(t.transcript_source, t.transcript_source_label);
+        const isRunning = ACTIVE_SET.has(t.status);
+        const srcBadge = isRunning ? "" : sourceBadgeHtml(t.transcript_source, t.transcript_source_label);
         const metaLeft = [
           t.author ? `<span>${esc(t.author)}</span>` : "",
           !ins ? `<span>${esc(t.prompt)} · ${esc(t.cli)}</span>` : ""
@@ -1853,7 +1854,7 @@
               <h2 class="detail-title">${esc(task.title || task.bvid || task.source)}</h2>
               <div class="task-meta" style="margin-top:6px;">
                 ${badgeHtml(task.status)}
-                ${sourceBadgeHtml(task.transcript_source, task.transcript_source_label)}
+                ${isActive ? "" : sourceBadgeHtml(task.transcript_source, task.transcript_source_label)}
                 ${task.author ? `<span>UP: ${esc(task.author)}</span>` : ""}
                 ${task.duration_str ? `<span>时长 ${esc(task.duration_str)}</span>` : ""}
                 <span>模板: ${esc(task.prompt)}</span><span>CLI: ${esc(task.cli)}</span>${videoLink}

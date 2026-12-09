@@ -252,8 +252,12 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         task_dir_raw = task.get("task_dir")
         base_dir = Path(task_dir_raw) if task_dir_raw else None
 
-        # Resolve and backfill transcript_source (including legacy tasks)
-        src = infer_transcript_source(base_dir, explicit=task.get("transcript_source"))
+        # Resolve and backfill transcript_source (avoid leaking prior run's source onto active reruns)
+        explicit_src = task.get("transcript_source")
+        if task.get("status") in ACTIVE_STATUSES and not explicit_src:
+            src = ""
+        else:
+            src = infer_transcript_source(base_dir, explicit=explicit_src)
         if src:
             enriched["transcript_source"] = src
             enriched["transcript_source_label"] = TRANSCRIPT_SOURCE_LABELS.get(src, src)
