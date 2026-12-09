@@ -109,36 +109,52 @@ def download_audio_for_asr(
     key = media_cache_key(bvid=bvid, part=part, fallback_url=url)
 
     def _download(staging_dir: Path) -> Path:
-        cmd = [
+        fmt_selector = (
+            "bestaudio[ext=m4a][url!*=mcdn.bilivideo.cn]"
+            "/bestaudio[url!*=mcdn.bilivideo.cn]"
+            "/bestaudio[ext=m4a]/bestaudio/best"
+        )
+        base_cmd = [
             yt_dlp,
             "-4",
             "--socket-timeout",
             "20",
+            "--retries",
+            "3",
+            "--fragment-retries",
+            "3",
             "-f",
-            "bestaudio[ext=m4a]/bestaudio/best",
+            fmt_selector,
             "--no-playlist",
             "--no-warnings",
             "--output",
             str(staging_dir / "audio.%(ext)s"),
         ]
         if cookies and Path(cookies).expanduser().is_file():
-            cmd.extend(["--cookies", str(Path(cookies).expanduser())])
+            base_cmd.extend(["--cookies", str(Path(cookies).expanduser())])
         elif cookies_from_browser and cookies_from_browser.lower() not in {"none", "off", "false"}:
-            cmd.extend(["--cookies-from-browser", cookies_from_browser])
-        cmd.append(url)
+            base_cmd.extend(["--cookies-from-browser", cookies_from_browser])
+        base_cmd.append(url)
 
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        candidates = [
-            p
-            for p in staging_dir.glob("audio.*")
-            if p.is_file() and p.suffix.lower() in AUDIO_EXTS and p.stat().st_size > 0
-        ]
-        if candidates:
-            candidates.sort(key=lambda p: p.stat().st_size, reverse=True)
-            return candidates[0]
+        last_err = ""
+        for attempt in range(2):
+            for stale in staging_dir.glob("audio.*"):
+                stale.unlink(missing_ok=True)
+            proc = subprocess.run(base_cmd, capture_output=True, text=True)
+            candidates = [
+                p
+                for p in staging_dir.glob("audio.*")
+                if p.is_file() and p.suffix.lower() in AUDIO_EXTS and p.stat().st_size > 0
+            ]
+            if candidates:
+                candidates.sort(key=lambda p: p.stat().st_size, reverse=True)
+                return candidates[0]
+            last_err = (proc.stderr or proc.stdout).strip()
+            if attempt == 0 and ("timed out" in last_err.lower() or "mcdn" in last_err.lower()):
+                continue
+            break
 
-        err = (proc.stderr or proc.stdout).strip()
-        raise RuntimeError(f"yt-dlp 下载音频失败:\n{err}")
+        raise RuntimeError(f"yt-dlp 下载音频失败:\n{last_err}")
 
     return get_or_download_media(
         cache_dir=target_cache_dir,

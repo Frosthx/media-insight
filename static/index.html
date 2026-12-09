@@ -306,7 +306,7 @@
           grid-template-columns: minmax(204px, 1fr) minmax(0, 820px) minmax(0px, 1fr);
           gap: 24px;
         }
-        .reader-toc-rail { grid-column: 1; width: 204px; max-width: 100%; justify-self: start; }
+        .reader-toc-rail { grid-column: 1; width: 100%; max-width: 300px; justify-self: start; }
         .reader-main { grid-column: 2; max-width: 820px; }
 
         /* Collapsed TOC or No TOC in default mode */
@@ -339,7 +339,7 @@
         /* Full width mode: Left TOC + full remaining width */
         .layout[data-width="full"] .detail-hdr,
         .layout[data-width="full"] .reader-wrap {
-          grid-template-columns: 204px minmax(0, 1fr);
+          grid-template-columns: 240px minmax(0, 1fr);
           gap: 24px;
         }
         .layout[data-width="full"] .detail-hdr-inner,
@@ -783,7 +783,6 @@
         </div>
         <div class="sidebar-peek-hdr desktop-only">
           <span style="font-weight:600;color:#e2e8f0;font-size:13px;">任务列表</span>
-          <button type="button" class="sm" id="btnSidebarPinFromPeek" title="固定左侧任务列表 (⌘ + \)">固定面板</button>
         </div>
         <form class="box" id="submitForm">
           <textarea id="sourceInput" placeholder="粘贴 B 站分享文案、b23.tv 短链、视频链接或 BV 号..." required></textarea>
@@ -2250,7 +2249,6 @@
 
       const expandBtn = $("btnSidebarExpand");
       const collapseBtn = $("btnSidebarCollapse");
-      const pinFromPeekBtn = $("btnSidebarPinFromPeek");
       const sb = $("sidebar");
       if (expandBtn) {
         expandBtn.addEventListener("mouseenter", () => {
@@ -2269,9 +2267,6 @@
       }
       if (collapseBtn) {
         collapseBtn.addEventListener("click", (ev) => setSidebarPinned(false, ev.detail > 0));
-      }
-      if (pinFromPeekBtn) {
-        pinFromPeekBtn.addEventListener("click", () => setSidebarPinned(true));
       }
       if (sb) {
         sb.addEventListener("mouseenter", () => {
