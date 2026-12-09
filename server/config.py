@@ -1,4 +1,4 @@
-"""Environment-driven configuration for bili-summarizer-server."""
+"""Environment-driven configuration for media-insight server."""
 
 from __future__ import annotations
 

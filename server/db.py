@@ -421,7 +421,7 @@ class TaskStore:
         return recovered
 
     def import_existing_notes(self, notes_dir: Path) -> int:
-        """Scan ~/Documents/bili-notes/* and register existing summary_*.md files into SQLite."""
+        """Scan notes_dir/* and register existing summary_*.md files into SQLite."""
         if not notes_dir.is_dir():
             return 0
 
