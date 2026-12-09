@@ -453,8 +453,11 @@ class TaskWorkerPool:
                 used_ocr = True
                 tracker.set_artifact("ocr_notes", ocr_notes_path)
             tracker.set_stage("fetch_sub", "CLEANING", detail="复用已有清洗字幕")
-            if explicit_ocr and not used_ocr:
-                tracker.set_stage("ocr", "EXTRACTING_OCR", detail="正在提取视频画面字幕与花字 (macOS Vision OCR)...")
+            should_backfill_ocr = not used_ocr and (
+                explicit_ocr or (base_source == "local_asr" and ocr_allowed_by_duration)
+            )
+            if should_backfill_ocr:
+                tracker.set_stage("ocr", "EXTRACTING_OCR", detail="正在补齐视频画面字幕与花字 (macOS Vision OCR)...")
                 try:
                     ocr_path, ocr_stats = extract_video_ocr(
                         url=metadata["base_url"],
