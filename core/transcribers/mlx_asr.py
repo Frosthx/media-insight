@@ -1,0 +1,268 @@
+"""Local Apple Silicon ASR transcription via mlx-whisper."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import threading
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from core.media_cache import default_media_cache_dir, get_or_download_media, media_cache_key
+
+from .base import Transcriber
+
+_MLX_TRANSCRIBE_LOCK = threading.Lock()
+
+DEFAULT_ASR_MODEL = os.getenv(
+    "MEDIA_INSIGHT_ASR_MODEL",
+    "mlx-community/whisper-large-v3-turbo",
+)
+
+AUDIO_EXTS = {".m4a", ".mp3", ".opus", ".ogg", ".webm", ".wav", ".aac", ".flac", ".mp4"}
+
+
+def ensure_brew_in_path() -> None:
+    """Ensure Homebrew bin dirs are in PATH (critical under macOS launchd)."""
+    current = os.environ.get("PATH", "")
+    parts = current.split(":") if current else []
+    for extra in ("/opt/homebrew/bin", "/usr/local/bin"):
+        if extra not in parts and Path(extra).is_dir():
+            parts.insert(0, extra)
+    os.environ["PATH"] = ":".join(parts)
+
+
+def ensure_ffmpeg() -> str:
+    ensure_brew_in_path()
+    binary = shutil.which("ffmpeg")
+    if not binary:
+        raise RuntimeError(
+            "未找到 ffmpeg，本地 ASR 与画面 OCR 需要 ffmpeg。请运行: brew install ffmpeg"
+        )
+    return binary
+
+
+def _ensure_hf_endpoint(model_repo: str) -> None:
+    """Auto-fallback to hf-mirror.com if huggingface.co is unreachable and model isn't cached."""
+    if os.environ.get("HF_ENDPOINT"):
+        return
+    cache_key = "models--" + model_repo.replace("/", "--")
+    cache_dir = Path.home() / ".cache" / "huggingface" / "hub" / cache_key / "snapshots"
+    if cache_dir.is_dir() and any(cache_dir.iterdir()):
+        return
+    try:
+        req = urllib.request.Request("https://huggingface.co/api/models", method="HEAD")
+        with urllib.request.urlopen(req, timeout=2.5):
+            return
+    except Exception:  # noqa: BLE001
+        os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+
+
+def _format_srt_timestamp(seconds: float) -> str:
+    ms_total = max(0, int(round(seconds * 1000)))
+    hours, rem = divmod(ms_total, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, ms = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
+
+
+def build_asr_initial_prompt(metadata: Optional[dict[str, Any]] = None) -> str:
+    """Build a concise Simplified Chinese prompt anchoring proper nouns from video metadata."""
+    if not metadata:
+        return "以下为简体中文视频解说内容，请使用标准简体中文和常用标点输出。"
+    title = str(metadata.get("title") or "").strip()
+    author = str(metadata.get("author") or "").strip()
+    tags = [str(t).strip() for t in (metadata.get("tags") or []) if str(t).strip()][:8]
+    pieces = ["以下为简体中文视频解说，请使用简体中文输出。"]
+    if title:
+        pieces.append(f"标题：{title}。")
+    if author:
+        pieces.append(f"UP主：{author}。")
+    if tags:
+        pieces.append(f"关键词：{'、'.join(tags)}。")
+    return "".join(pieces)
+
+
+def download_audio_for_asr(
+    url: str,
+    task_dir: Path,
+    cookies: Optional[str] = None,
+    cookies_from_browser: Optional[str] = None,
+    cache_dir: Optional[Path] = None,
+    bvid: Optional[str] = None,
+    part: int = 1,
+) -> tuple[Path, bool]:
+    """Acquire audio-only stream via shared single-flight media cache.
+
+    Returns:
+        (audio_file_path, cache_hit)
+    """
+    ensure_brew_in_path()
+    yt_dlp = shutil.which("yt-dlp")
+    if not yt_dlp:
+        raise RuntimeError("未找到 yt-dlp，无法下载音频。")
+
+    target_cache_dir = cache_dir or default_media_cache_dir()
+    key = media_cache_key(bvid=bvid, part=part, fallback_url=url)
+
+    def _download(staging_dir: Path) -> Path:
+        cmd = [
+            yt_dlp,
+            "-4",
+            "--socket-timeout",
+            "20",
+            "-f",
+            "bestaudio[ext=m4a]/bestaudio/best",
+            "--no-playlist",
+            "--no-warnings",
+            "--output",
+            str(staging_dir / "audio.%(ext)s"),
+        ]
+        if cookies and Path(cookies).expanduser().is_file():
+            cmd.extend(["--cookies", str(Path(cookies).expanduser())])
+        elif cookies_from_browser and cookies_from_browser.lower() not in {"none", "off", "false"}:
+            cmd.extend(["--cookies-from-browser", cookies_from_browser])
+        cmd.append(url)
+
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        candidates = [
+            p
+            for p in staging_dir.glob("audio.*")
+            if p.is_file() and p.suffix.lower() in AUDIO_EXTS and p.stat().st_size > 0
+        ]
+        if candidates:
+            candidates.sort(key=lambda p: p.stat().st_size, reverse=True)
+            return candidates[0]
+
+        err = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError(f"yt-dlp 下载音频失败:\n{err}")
+
+    return get_or_download_media(
+        cache_dir=target_cache_dir,
+        cache_key=key,
+        kind="audio",
+        valid_exts=AUDIO_EXTS,
+        downloader=_download,
+    )
+
+
+class MlxWhisperTranscriber(Transcriber):
+    """Apple Silicon MLX Whisper transcriber outputting standard .srt files."""
+
+    name = "mlx_whisper"
+
+    def __init__(self, model_repo: Optional[str] = None) -> None:
+        self.model_repo = (model_repo or DEFAULT_ASR_MODEL).strip()
+
+    def transcribe(
+        self,
+        audio_path: Path,
+        output_dir: Path,
+        language: str = "zh",
+        initial_prompt: Optional[str] = None,
+        duration_seconds: Optional[float] = None,
+        progress_cb: Optional[Callable[[str], None]] = None,
+    ) -> Path:
+        srt_path, _ = self.transcribe_with_stats(
+            audio_path=audio_path,
+            output_dir=output_dir,
+            language=language,
+            initial_prompt=initial_prompt,
+            duration_seconds=duration_seconds,
+            progress_cb=progress_cb,
+        )
+        return srt_path
+
+    def transcribe_with_stats(
+        self,
+        audio_path: Path,
+        output_dir: Path,
+        language: Optional[str] = "zh",
+        initial_prompt: Optional[str] = None,
+        duration_seconds: Optional[float] = None,
+        progress_cb: Optional[Callable[[str], None]] = None,
+    ) -> tuple[Path, dict[str, Any]]:
+        ensure_ffmpeg()
+        _ensure_hf_endpoint(self.model_repo)
+        try:
+            import mlx_whisper  # type: ignore[import-untyped]
+        except ImportError as exc:
+            raise RuntimeError(
+                "未安装 mlx-whisper，无法运行本地 Apple Silicon ASR。请在项目根目录执行: uv add mlx-whisper"
+            ) from exc
+
+        t0 = time.monotonic()
+        if progress_cb:
+            progress_cb(f"正在使用 {self.model_repo.split('/')[-1]} 进行本地语音识别...")
+
+        kwargs: dict[str, Any] = {
+            "path_or_hf_repo": self.model_repo,
+            "condition_on_previous_text": False,
+            "verbose": False,
+        }
+        if language and language.lower() != "auto":
+            kwargs["language"] = language
+        if initial_prompt:
+            kwargs["initial_prompt"] = initial_prompt
+
+        with _MLX_TRANSCRIBE_LOCK:
+            result = mlx_whisper.transcribe(str(audio_path), **kwargs)
+        segments = result.get("segments") or []
+
+        srt_entries: list[str] = []
+        speech_seconds = 0.0
+        total_chars = 0
+        last_text = ""
+        repeat_streak = 0
+
+        for seg in segments:
+            text = str(seg.get("text") or "").strip()
+            if not text:
+                continue
+            no_speech = float(seg.get("no_speech_prob") or 0.0)
+            comp_ratio = float(seg.get("compression_ratio") or 0.0)
+            if no_speech > 0.88 and len(text) <= 8:
+                continue
+            if comp_ratio > 2.8 and len(text) > 20:
+                continue
+            # Suppress identical Whisper loop hallucinations (>2 consecutive repeats)
+            if text == last_text:
+                repeat_streak += 1
+                if repeat_streak >= 2:
+                    continue
+            else:
+                last_text = text
+                repeat_streak = 0
+
+            start = max(0.0, float(seg.get("start") or 0.0))
+            end = max(start + 0.2, float(seg.get("end") or (start + 1.0)))
+            speech_seconds += max(0.0, end - start)
+            total_chars += len(text)
+            idx = len(srt_entries) + 1
+            srt_entries.append(
+                f"{idx}\n{_format_srt_timestamp(start)} --> {_format_srt_timestamp(end)}\n{text}\n"
+            )
+
+        srt_path = output_dir / "raw_sub.asr.srt"
+        srt_path.write_text("\n".join(srt_entries), encoding="utf-8")
+
+        elapsed = round(time.monotonic() - t0, 2)
+        total_dur = float(duration_seconds or 0.0)
+        if total_dur <= 0 and segments:
+            total_dur = max(float(s.get("end") or 0.0) for s in segments)
+        speech_ratio = round(min(1.0, speech_seconds / total_dur), 3) if total_dur > 0 else 0.0
+
+        stats = {
+            "provider": self.name,
+            "model": self.model_repo,
+            "detected_language": str(result.get("language") or language or ""),
+            "segments": len(srt_entries),
+            "char_count": total_chars,
+            "speech_seconds": round(speech_seconds, 1),
+            "speech_ratio": speech_ratio,
+            "elapsed_seconds": elapsed,
+        }
+        return srt_path, stats

@@ -1,0 +1,530 @@
+"""SQLite (WAL) task store, history index, startup recovery, and note auto-import."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import threading
+import uuid
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterator, Optional
+
+ACTIVE_STATUSES = (
+    "QUEUED",
+    "FETCHING_META",
+    "ENRICHING",
+    "FETCHING_SUB",
+    "TRANSCRIBING",
+    "EXTRACTING_OCR",
+    "CLEANING",
+    "RENDERING_PROMPT",
+    "SUMMARIZING",
+    "FINALIZING",
+)
+
+RUNNING_STATUSES = (
+    "FETCHING_META",
+    "ENRICHING",
+    "FETCHING_SUB",
+    "TRANSCRIBING",
+    "EXTRACTING_OCR",
+    "CLEANING",
+    "RENDERING_PROMPT",
+    "SUMMARIZING",
+    "FINALIZING",
+)
+
+FRONTMATTER_KV_RE = re.compile(r"^([a-zA-Z0-9_]+):\s*(.+?)\s*$")
+
+
+def now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def generate_task_id() -> str:
+    return f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+
+
+def _pid_is_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _parse_frontmatter(md_path: Path) -> dict[str, str]:
+    result: dict[str, str] = {}
+    try:
+        text = md_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return result
+    if not text.startswith("---"):
+        return result
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return result
+    for line in parts[1].splitlines():
+        m = FRONTMATTER_KV_RE.match(line.strip())
+        if m:
+            key = m.group(1).strip()
+            val = m.group(2).strip().strip('"').strip("'")
+            result[key] = val
+    return result
+
+
+class TaskStore:
+    """Thread-safe SQLite store backing async task queueing and full history lookup."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._init_schema()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=30000;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _init_schema(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tasks (
+                    task_id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    canonical_url TEXT,
+                    bvid TEXT,
+                    part INTEGER NOT NULL DEFAULT 1,
+                    title TEXT,
+                    author TEXT,
+                    duration_str TEXT,
+                    cli TEXT NOT NULL,
+                    model TEXT,
+                    prompt TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    current_stage TEXT,
+                    progress_detail TEXT,
+                    pid INTEGER,
+                    task_dir TEXT,
+                    summary_path TEXT,
+                    error_code TEXT,
+                    error_message TEXT,
+                    created_at TEXT NOT NULL,
+                    started_at TEXT,
+                    updated_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    elapsed_seconds REAL NOT NULL DEFAULT 0,
+                    reuse_transcript INTEGER NOT NULL DEFAULT 0,
+                    enable_ocr INTEGER NOT NULL DEFAULT 0,
+                    transcript_source TEXT,
+                    archived INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+            if "archived" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+            if "enable_ocr" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN enable_ocr INTEGER NOT NULL DEFAULT 0")
+            if "transcript_source" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN transcript_source TEXT")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_bvid ON tasks(bvid)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_summary_path ON tasks(summary_path)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_archived ON tasks(archived)")
+
+    @staticmethod
+    def _row_to_dict(row: sqlite3.Row | None) -> Optional[dict[str, Any]]:
+        if row is None:
+            return None
+        d = dict(row)
+        d["reuse_transcript"] = bool(d.get("reuse_transcript"))
+        d["enable_ocr"] = bool(d.get("enable_ocr", 0))
+        d["archived"] = bool(d.get("archived", 0))
+        return d
+
+    def create_task(
+        self,
+        source: str,
+        canonical_url: str,
+        bvid: Optional[str],
+        part: int,
+        cli: str,
+        model: Optional[str],
+        prompt: str,
+        reuse_transcript: bool = False,
+        enable_ocr: bool = False,
+        task_dir: Optional[str] = None,
+        title: Optional[str] = None,
+        author: Optional[str] = None,
+        duration_str: Optional[str] = None,
+    ) -> dict[str, Any]:
+        task_id = generate_task_id()
+        now = now_iso()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    task_id, source, canonical_url, bvid, part, title, author, duration_str,
+                    cli, model, prompt, status, current_stage, progress_detail,
+                    task_dir, created_at, updated_at, reuse_transcript, enable_ocr
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 'queued', '等待执行', ?, ?, ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    source,
+                    canonical_url,
+                    bvid,
+                    part,
+                    title,
+                    author,
+                    duration_str,
+                    cli,
+                    model,
+                    prompt,
+                    task_dir,
+                    now,
+                    now,
+                    1 if reuse_transcript else 0,
+                    1 if enable_ocr else 0,
+                ),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        assert row is not None
+        return self._row_to_dict(row)  # type: ignore[return-value]
+
+    def get_task(self, task_id: str) -> Optional[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        return self._row_to_dict(row)
+
+    def find_active_duplicate(
+        self,
+        bvid: Optional[str],
+        canonical_url: str,
+        part: int,
+        prompt: str,
+        cli: Optional[str] = None,
+        model: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
+        model_norm = (model or "").strip()
+        with self._lock, self._connect() as conn:
+            if bvid:
+                row = conn.execute(
+                    f"""
+                    SELECT * FROM tasks
+                    WHERE bvid = ? AND part = ? AND prompt = ?
+                      AND (? IS NULL OR cli = ?)
+                      AND COALESCE(model, '') = ?
+                      AND status IN ({placeholders})
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (bvid, part, prompt, cli, cli, model_norm, *ACTIVE_STATUSES),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    f"""
+                    SELECT * FROM tasks
+                    WHERE canonical_url = ? AND prompt = ?
+                      AND (? IS NULL OR cli = ?)
+                      AND COALESCE(model, '') = ?
+                      AND status IN ({placeholders})
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (canonical_url, prompt, cli, cli, model_norm, *ACTIVE_STATUSES),
+                ).fetchone()
+        return self._row_to_dict(row)
+
+    def update_task(self, task_id: str, **fields: Any) -> Optional[dict[str, Any]]:
+        if not fields:
+            return self.get_task(task_id)
+        allowed = {
+            "canonical_url",
+            "bvid",
+            "part",
+            "title",
+            "author",
+            "duration_str",
+            "cli",
+            "model",
+            "prompt",
+            "status",
+            "current_stage",
+            "progress_detail",
+            "pid",
+            "task_dir",
+            "summary_path",
+            "error_code",
+            "error_message",
+            "started_at",
+            "updated_at",
+            "finished_at",
+            "elapsed_seconds",
+            "reuse_transcript",
+            "enable_ocr",
+            "transcript_source",
+            "archived",
+        }
+        filtered = {k: v for k, v in fields.items() if k in allowed}
+        filtered.setdefault("updated_at", now_iso())
+        if "reuse_transcript" in filtered:
+            filtered["reuse_transcript"] = 1 if filtered["reuse_transcript"] else 0
+        if "enable_ocr" in filtered:
+            filtered["enable_ocr"] = 1 if filtered["enable_ocr"] else 0
+        if "archived" in filtered:
+            filtered["archived"] = 1 if filtered["archived"] else 0
+
+        assignments = ", ".join(f"{k} = ?" for k in filtered.keys())
+        values = list(filtered.values()) + [task_id]
+
+        with self._lock, self._connect() as conn:
+            conn.execute(f"UPDATE tasks SET {assignments} WHERE task_id = ?", values)
+            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        return self._row_to_dict(row)
+
+    def claim_next_queued_task(self) -> Optional[dict[str, Any]]:
+        now = now_iso()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE status = 'QUEUED' ORDER BY created_at ASC LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+            task_id = row["task_id"]
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'FETCHING_META',
+                    current_stage = 'fetch_meta',
+                    progress_detail = '开始执行任务...',
+                    started_at = ?,
+                    updated_at = ?
+                WHERE task_id = ?
+                """,
+                (now, now, task_id),
+            )
+            updated = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        return self._row_to_dict(updated)
+
+    def list_tasks(
+        self,
+        query: str = "",
+        status: str = "",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[int, list[dict[str, Any]]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        q = query.strip()
+        if q:
+            like = f"%{q}%"
+            clauses.append("(title LIKE ? OR author LIKE ? OR bvid LIKE ? OR source LIKE ?)")
+            params.extend([like, like, like, like])
+
+        st = status.strip().upper()
+        if st == "ARCHIVED":
+            clauses.append("archived = 1")
+        else:
+            clauses.append("archived = 0")
+            if st == "ACTIVE":
+                placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
+                clauses.append(f"status IN ({placeholders})")
+                params.extend(ACTIVE_STATUSES)
+            elif st:
+                clauses.append("status = ?")
+                params.append(st)
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        with self._lock, self._connect() as conn:
+            total = int(
+                conn.execute(f"SELECT COUNT(*) FROM tasks {where}", params).fetchone()[0]
+            )
+            rows = conn.execute(
+                f"SELECT * FROM tasks {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                (*params, limit, offset),
+            ).fetchall()
+
+        return total, [self._row_to_dict(r) for r in rows if r is not None]  # type: ignore[misc]
+
+    def count_tasks_in_dir(self, task_dir: str, exclude_task_id: str) -> int:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE task_dir = ? AND task_id != ?",
+                (task_dir, exclude_task_id),
+            ).fetchone()
+            return int(row[0]) if row else 0
+
+    def has_active_task_in_dir(self, task_dir: str, exclude_task_id: str) -> bool:
+        placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                f"SELECT 1 FROM tasks WHERE task_dir = ? AND task_id != ? AND status IN ({placeholders}) LIMIT 1",
+                (task_dir, exclude_task_id, *ACTIVE_STATUSES),
+            ).fetchone()
+            return row is not None
+
+    def delete_task(self, task_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM tasks WHERE task_id = ?", (task_id,))
+            return cur.rowcount > 0
+
+    def recover_interrupted_tasks(self) -> int:
+        """Mark stale in-progress tasks from before a server restart as FAILED."""
+        placeholders = ",".join("?" for _ in RUNNING_STATUSES)
+        recovered = 0
+        now = now_iso()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT task_id, pid FROM tasks WHERE status IN ({placeholders})",
+                RUNNING_STATUSES,
+            ).fetchall()
+            for row in rows:
+                if not _pid_is_alive(row["pid"]):
+                    conn.execute(
+                        """
+                        UPDATE tasks
+                        SET status = 'FAILED',
+                            pid = NULL,
+                            error_code = 'SERVER_RESTARTED',
+                            error_message = '服务重启导致该任务中断，可直接点击重跑。',
+                            progress_detail = '服务重启中断',
+                            finished_at = ?,
+                            updated_at = ?
+                        WHERE task_id = ?
+                        """,
+                        (now, now, row["task_id"]),
+                    )
+                    recovered += 1
+        return recovered
+
+    def import_existing_notes(self, notes_dir: Path) -> int:
+        """Scan ~/Documents/bili-notes/* and register existing summary_*.md files into SQLite."""
+        if not notes_dir.is_dir():
+            return 0
+
+        imported = 0
+        with self._lock, self._connect() as conn:
+            existing_paths = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT summary_path FROM tasks WHERE summary_path IS NOT NULL"
+                ).fetchall()
+            }
+
+            for folder in sorted(notes_dir.iterdir()):
+                if not folder.is_dir():
+                    continue
+                meta_path = folder / "metadata.json"
+                if not meta_path.is_file():
+                    continue
+                try:
+                    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+
+                state_data: dict[str, Any] = {}
+                state_path = folder / "state.json"
+                if state_path.is_file():
+                    try:
+                        state_data = json.loads(state_path.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        pass
+
+                summary_files = sorted(folder.glob("summary_*.md"))
+                for md_path in summary_files:
+                    md_str = str(md_path.resolve())
+                    if md_str in existing_paths or md_path.stat().st_size == 0:
+                        continue
+
+                    fm = _parse_frontmatter(md_path)
+                    prompt_name = fm.get("prompt") or md_path.stem.removeprefix("summary_") or "default"
+                    cli_name = fm.get("cli") or str(state_data.get("cli") or "pi")
+                    model_val = fm.get("model")
+                    if model_val in {"", "default", None}:
+                        model_val = None
+
+                    created_raw = fm.get("created") or state_data.get("started_at") or ""
+                    if created_raw and " " in created_raw and "T" not in created_raw:
+                        created_iso = created_raw.replace(" ", "T")
+                    elif created_raw:
+                        created_iso = str(created_raw)
+                    else:
+                        created_iso = datetime.fromtimestamp(md_path.stat().st_mtime).isoformat(
+                            timespec="seconds"
+                        )
+
+                    task_id = f"import_{folder.name}_{prompt_name}"
+                    # Avoid primary key collision if re-importing
+                    if conn.execute("SELECT 1 FROM tasks WHERE task_id = ?", (task_id,)).fetchone():
+                        task_id = f"{task_id}_{uuid.uuid4().hex[:4]}"
+
+                    bvid = str(metadata.get("bvid") or fm.get("bvid") or "")
+                    part = int(metadata.get("part") or fm.get("part") or 1)
+                    url = str(metadata.get("base_url") or metadata.get("webpage_url") or fm.get("url") or "")
+                    title = str(metadata.get("title") or fm.get("title") or bvid or folder.name)
+                    author = str(metadata.get("author") or fm.get("author") or "")
+                    duration_str = str(metadata.get("duration_str") or fm.get("duration") or "")
+                    elapsed = float(state_data.get("elapsed_seconds") or 0.0)
+                    transcript_source = fm.get("transcript_source") or str(
+                        metadata.get("transcript_source") or ""
+                    )
+
+                    conn.execute(
+                        """
+                        INSERT INTO tasks (
+                            task_id, source, canonical_url, bvid, part, title, author, duration_str,
+                            cli, model, prompt, status, current_stage, progress_detail,
+                            task_dir, summary_path, created_at, started_at, updated_at, finished_at,
+                            elapsed_seconds, reuse_transcript, transcript_source
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SUCCEEDED', 'done', '已从本地笔记自动导入',
+                                  ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                        """,
+                        (
+                            task_id,
+                            url or bvid,
+                            url,
+                            bvid,
+                            part,
+                            title,
+                            author,
+                            duration_str,
+                            cli_name,
+                            model_val,
+                            prompt_name,
+                            str(folder.resolve()),
+                            md_str,
+                            created_iso,
+                            created_iso,
+                            created_iso,
+                            created_iso,
+                            elapsed,
+                            transcript_source or None,
+                        ),
+                    )
+                    existing_paths.add(md_str)
+                    imported += 1
+
+        return imported
