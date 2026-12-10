@@ -1,6 +1,7 @@
 """Platform source adapters (Bilibili, YouTube, Xiaohongshu, Podcasts, etc.)."""
 
 from .base import SourceAdapter
+from .bilibili import BilibiliAdapter
 from .bilibili_auth import (
     clear_bilibili_auth,
     ensure_fresh_bilibili_cookies,
@@ -10,14 +11,27 @@ from .bilibili_auth import (
     refresh_bilibili_cookies_if_needed,
 )
 from .bilibili_enricher import enrich_bilibili_context
+from .bilibili_fetcher import (
+    FetchError,
+    download_subtitles,
+    fetch_metadata,
+    format_duration,
+    normalize_source,
+)
 
 __all__ = [
+    "BilibiliAdapter",
+    "FetchError",
     "SourceAdapter",
     "clear_bilibili_auth",
+    "download_subtitles",
     "enrich_bilibili_context",
     "ensure_fresh_bilibili_cookies",
+    "fetch_metadata",
+    "format_duration",
     "generate_qr_login",
     "get_bilibili_auth_status",
+    "normalize_source",
     "poll_qr_login",
     "refresh_bilibili_cookies_if_needed",
 ]

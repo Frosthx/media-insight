@@ -1,5 +1,5 @@
 // App-shell Service Worker for Media Insight PWA (bypasses /api/*, caches static assets).
-const CACHE_NAME = "media-insight-shell-v2";
+const CACHE_NAME = "media-insight-shell-v3";
 const PRECACHE_URLS = [
   "/manifest.json",
   "/icon-192.png",
@@ -47,18 +47,18 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // HTML / App shell: network-first with cache fallback
-  if (req.mode === "navigate" || url.pathname === "/") {
+  // App shell HTML, CSS, ES modules: network-first with cache fallback
+  if (req.mode === "navigate" || url.pathname === "/" || url.pathname === "/styles.css" || url.pathname.startsWith("/js/")) {
     event.respondWith(
       fetch(req)
         .then((resp) => {
           if (resp && resp.ok) {
             const copy = resp.clone();
-            caches.open(CACHE_NAME).then((c) => c.put("/", copy)).catch(() => {});
+            caches.open(CACHE_NAME).then((c) => c.put(req, copy)).catch(() => {});
           }
           return resp;
         })
-        .catch(() => caches.match("/"))
+        .catch(() => caches.match(req))
     );
   }
 });

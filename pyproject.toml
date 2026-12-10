@@ -1,17 +1,27 @@
 [project]
 name = "media-insight"
-version = "0.1.0"
+version = "0.2.0"
 description = "Self-hosted multi-platform media & content intelligence engine (video, audio, podcasts, notes)"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "cryptography>=51.0.1",
     "fastapi>=0.115.0",
-    "mlx-whisper>=0.4.3",
+    "mlx-whisper>=0.4.3; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "segno>=1.6.6",
     "uvicorn>=0.32.0",
     "yt-dlp>=2025.1.0",
 ]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.27.0",
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
 
 [build-system]
 requires = ["hatchling"]

@@ -75,12 +75,41 @@ class ContentItem:
 class InsightReport:
     """Structured output of deep AI analysis alongside the full Markdown note."""
 
+    content_style: str = ""
     tldr: str = ""
     value_score: Optional[int] = None
     value_verdict: str = ""
     watch_recommendation: str = ""
     creator_positioning: str = ""
-    creator_motivations: list[dict[str, Any]] = field(default_factory=list)
+    motivations: list[dict[str, Any]] = field(default_factory=list)
     key_takeaways: list[str] = field(default_factory=list)
     caveats: list[str] = field(default_factory=list)
     markdown_path: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], markdown_path: str = "") -> "InsightReport":
+        return cls(
+            content_style=str(data.get("content_style") or "").strip(),
+            tldr=str(data.get("tldr") or "").strip(),
+            value_score=data.get("value_score"),
+            value_verdict=str(data.get("value_verdict") or "").strip(),
+            watch_recommendation=str(data.get("watch_recommendation") or "").strip(),
+            creator_positioning=str(data.get("creator_positioning") or "").strip(),
+            motivations=list(data.get("motivations") or []),
+            key_takeaways=list(data.get("key_takeaways") or []),
+            caveats=list(data.get("caveats") or []),
+            markdown_path=markdown_path,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "content_style": self.content_style,
+            "tldr": self.tldr,
+            "value_score": self.value_score,
+            "value_verdict": self.value_verdict,
+            "watch_recommendation": self.watch_recommendation,
+            "creator_positioning": self.creator_positioning,
+            "motivations": self.motivations,
+            "key_takeaways": self.key_takeaways,
+            "caveats": self.caveats,
+        }

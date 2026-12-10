@@ -7,7 +7,6 @@ import json
 import logging
 import re
 import shutil
-import sys
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,8 +16,10 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from core import __version__
 from core.media_cache import MediaCleanupScheduler, cleanup_expired_media
 from core.net import install_ipv4_preference
+from core.runners import SUPPORTED_CLIS
 from core.sources.bilibili_auth import (
     clear_bilibili_auth,
     ensure_fresh_bilibili_cookies,
@@ -29,7 +30,9 @@ from core.sources.bilibili_auth import (
     start_qr_background_watcher,
     stop_qr_background_watcher,
 )
+from core.sources.bilibili_fetcher import FetchError, normalize_source
 from core.transcribers import TRANSCRIPT_SOURCE_LABELS, infer_transcript_source
+from core.writer import list_builtin_prompts
 
 from .config import Settings, load_settings
 from .db import ACTIVE_STATUSES, TaskStore
@@ -78,14 +81,6 @@ class RerunTaskRequest(BaseModel):
 def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     install_ipv4_preference()
     settings = custom_settings or load_settings()
-
-    scripts_dir = str(settings.skill_scripts_dir)
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-
-    from lib.fetcher import FetchError, normalize_source
-    from lib.runners import SUPPORTED_CLIS
-    from lib.writer import list_builtin_prompts
 
     store = TaskStore(settings.db_path)
     worker_pool = TaskWorkerPool(settings, store)
@@ -145,7 +140,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
 
     app = FastAPI(
         title="Media Insight Server",
-        version="0.2.0",
+        version=__version__,
         lifespan=lifespan,
     )
     app.state.settings = settings
@@ -181,7 +176,27 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     # ---------- Static PWA Pages ----------
     @app.get("/", include_in_schema=False)
     def serve_index() -> FileResponse:
-        return FileResponse(STATIC_DIR / "index.html")
+        return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+
+    @app.get("/styles.css", include_in_schema=False)
+    def serve_styles() -> FileResponse:
+        return FileResponse(
+            STATIC_DIR / "styles.css",
+            media_type="text/css; charset=utf-8",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @app.get("/js/{filename:path}", include_in_schema=False)
+    def serve_js_module(filename: str) -> FileResponse:
+        js_root = (STATIC_DIR / "js").resolve()
+        candidate = (js_root / filename).resolve()
+        if not candidate.is_relative_to(js_root) or candidate.suffix != ".js" or not candidate.is_file():
+            raise HTTPException(status_code=404, detail="JS module not found")
+        return FileResponse(
+            candidate,
+            media_type="application/javascript; charset=utf-8",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     @app.get("/manifest.json", include_in_schema=False)
     def serve_manifest() -> FileResponse:
@@ -219,7 +234,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     def health() -> dict[str, Any]:
         return {
             "status": "ok",
-            "version": "0.1.0",
+            "version": __version__,
             "auth_enabled": bool(settings.api_token),
             "default_cli": settings.default_cli,
             "default_prompt": settings.default_prompt,

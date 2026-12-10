@@ -5,8 +5,20 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
+from .asr import (
+    ASRNotImplementedError,
+    BaseASRProvider,
+    MlxWhisperASRProvider,
+    UnimplementedASRProvider,
+    get_asr_provider,
+)
 from .base import Transcriber
-from .mlx_asr import MlxWhisperTranscriber, build_asr_initial_prompt, download_audio_for_asr
+from .mlx_asr import (
+    MlxWhisperTranscriber,
+    build_asr_initial_prompt,
+    download_audio_for_asr,
+    infer_asr_language_and_prompt,
+)
 from .vision_ocr import build_ocr_notes_from_frames, extract_video_ocr, scan_video_ocr_raw
 
 TRANSCRIPT_SOURCE_LABELS: dict[str, str] = {
@@ -67,13 +79,21 @@ def infer_transcript_source(task_dir: Optional[Path], explicit: Optional[str] = 
 
 
 __all__ = [
-    "Transcriber",
+    "ASRNotImplementedError",
+    "BaseASRProvider",
+    "MlxWhisperASRProvider",
     "MlxWhisperTranscriber",
     "TRANSCRIPT_SOURCE_LABELS",
+    "Transcriber",
+    "UnimplementedASRProvider",
     "build_asr_initial_prompt",
+    "build_ocr_notes_from_frames",
     "combine_transcript_source",
     "detect_subtitle_source",
     "download_audio_for_asr",
     "extract_video_ocr",
+    "get_asr_provider",
+    "infer_asr_language_and_prompt",
     "infer_transcript_source",
+    "scan_video_ocr_raw",
 ]

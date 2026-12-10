@@ -1,0 +1,964 @@
+import { closeBiliAuthModal, initBiliAuth, refreshBiliAuthStatus } from "./bili-auth.js";
+import { renderMarkdown } from "./markdown.js";
+import { closeMermaidLightbox, hydrateRichBlocks, initMermaidLightbox } from "./mermaid.js";
+import {
+  applyFloatingPlayerPos,
+  closeFloatingPlayer,
+  fpState,
+  initFloatingPlayer,
+  openFloatingPlayer,
+  runActiveTocUpdate,
+  scheduleScrollSync,
+  setActiveTocUpdater,
+  syncFloatingPlayer,
+  updateScrollTopBtn,
+} from "./player.js";
+import {
+  closeSidebarPeek,
+  initSidebar,
+  isSidebarPinned,
+  setSidebarPinned,
+  setTocCollapsed,
+  syncTocUi,
+} from "./sidebar.js";
+import {
+  $,
+  ACTIVE_SET,
+  STATUS_MAP,
+  api,
+  badgeHtml,
+  esc,
+  fmtNum,
+  fmtPct,
+  fmtTime,
+  getToken,
+  isLandscape,
+  isMobileView,
+  isTocOpen,
+  safeHttpUrl,
+  setToken,
+  shortContentStyle,
+  sourceBadgeHtml,
+  state,
+  toast,
+} from "./state.js";
+
+function populateSelects() {
+  const fill = (el, items, def) => {
+    if (!el) return;
+    el.innerHTML = items.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
+    if (def && items.includes(def)) el.value = def;
+  };
+  fill($("cliSelect"), state.config.clis, state.config.default_cli);
+  fill($("rerunCli"), state.config.clis, state.config.default_cli);
+}
+
+function renderInsightOverview(insight) {
+  if (!insight) return "";
+  const sc = insight.value_score;
+  const hasScore = sc !== null && sc !== undefined && sc !== "";
+  const scCls = sc >= 8 ? "high" : sc <= 5 ? "low" : "";
+  const hasBadges = Boolean(insight.content_style || hasScore || insight.watch_recommendation);
+  if (!hasBadges && !insight.value_verdict) return "";
+  return `
+    <section class="intel-card">
+      ${hasBadges ? `
+        <div class="intel-head">
+          ${insight.content_style ? `<span class="badge st-run">${esc(insight.content_style)}</span>` : ""}
+          ${hasScore ? `<span class="score-pill ${scCls}">AI 价值 ${esc(sc)}/10</span>` : ""}
+          ${insight.watch_recommendation ? `<span class="badge st-ok">${esc(insight.watch_recommendation)}</span>` : ""}
+        </div>` : ""}
+      ${insight.value_verdict ? `<div class="intel-verdict">${esc(insight.value_verdict)}</div>` : ""}
+    </section>`;
+}
+
+function renderContextTab(context, task, ocrNotes) {
+  if (!context && !ocrNotes) {
+    return '<div class="empty">该历史任务尚未采集数据与热评上下文，点击上方「重跑」即可补全。</div>';
+  }
+  const item = context?.item || {};
+  const creator = context?.creator || {};
+  const comm = context?.community || {};
+  const metrics = comm.metrics || {};
+  const works = creator.recent_works || [];
+  const links = item.extracted_links || [];
+  const pinned = comm.pinned_comments || [];
+  const hot = comm.top_comments || [];
+  const tagsHtml = (item.tags || []).map((t) => `<span class="tag-pill">#${esc(t)}</span>`).join("");
+  const desc = String(item.description || "").trim();
+  const showDesc = Boolean(desc && desc !== "-");
+  const srcBadge = sourceBadgeHtml(task?.transcript_source, task?.transcript_source_label);
+
+  const statsHtml = (comm.views != null || item.series_title || tagsHtml || showDesc || srcBadge) ? `
+    <div class="ctx-section">
+      <h3><span>作品数据与简介</span><span style="display:flex;align-items:center;gap:6px;">${srcBadge}${item.published_at ? `<span style="font-size:11.5px;font-weight:400;color:var(--muted);">发布于 ${esc(fmtTime(item.published_at))}</span>` : ""}</span></h3>
+      ${comm.views != null ? `
+        <div class="stat-row">
+          <span>播放 <b>${esc(fmtNum(comm.views))}</b></span>
+          <span>点赞 <b>${esc(fmtNum(comm.likes))}</b></span>
+          <span>投币 <b>${esc(fmtNum(comm.coins))}</b></span>
+          <span>收藏 <b>${esc(fmtNum(comm.favorites))}</b></span>
+          <span>转发 <b>${esc(fmtNum(comm.shares))}</b></span>
+          ${comm.danmaku != null ? `<span>弹幕 <b>${esc(fmtNum(comm.danmaku))}</b></span>` : ""}
+          ${comm.comments_count != null ? `<span>评论 <b>${esc(fmtNum(comm.comments_count))}</b></span>` : ""}
+        </div>
+        <div class="stat-row" style="margin-top:6px;color:var(--muted);">
+          <span>点赞率 <b>${esc(fmtPct(metrics.like_rate))}</b></span>
+          <span>收藏率 <b>${esc(fmtPct(metrics.favorite_rate))}</b></span>
+          <span>投币/点赞 <b>${esc(fmtPct(metrics.coin_to_like_ratio))}</b></span>
+        </div>` : ""}
+      ${item.series_title ? `<div style="margin-top:8px;font-size:12.5px;color:#cbd5e1;">合集：<b>${esc(item.series_title)}</b>${item.series_episode_count ? `（共 ${esc(item.series_episode_count)} 期）` : ""}</div>` : ""}
+      ${tagsHtml ? `<div style="margin-top:8px;">${tagsHtml}</div>` : ""}
+      ${showDesc ? `<div class="ctx-desc">${esc(desc)}</div>` : ""}
+    </div>` : "";
+
+  const worksHtml = works.length ? `
+    <div class="ctx-sub-label">近期投稿轨迹 (${works.length})</div>
+    ${works.map((w) => `
+      <div class="work-item">
+        <div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline;">
+          <a href="https://www.bilibili.com/video/${encodeURIComponent(w.bvid || "")}" target="_blank" rel="noopener noreferrer">
+            ${w.is_current ? '<span class="badge st-run" style="margin-right:6px;">本期</span>' : ""}${esc(w.title || w.bvid)}
+          </a>
+          <span style="font-size:11.5px;color:var(--muted);white-space:nowrap;">${w.views != null ? `${esc(fmtNum(w.views))} 播放` : ""}</span>
+        </div>
+        <div style="font-size:11.5px;color:var(--muted);margin-top:3px;">${esc((w.published_at || "").slice(0, 10))}${w.series ? ` · ${esc(w.series)}` : ""}</div>
+      </div>`).join("")}` : "";
+
+  const safeCreatorUrl = safeHttpUrl(creator.profile_url);
+  const creatorHtml = (creator.name || works.length) ? `
+    <div class="ctx-section">
+      <h3>UP 主档案与近期投稿</h3>
+      <div class="stat-row" style="margin-bottom:8px;">
+        <span>${safeCreatorUrl ? `<a href="${esc(safeCreatorUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);text-decoration:none;font-weight:600;">${esc(creator.name || "")} ↗</a>` : `<b>${esc(creator.name || "")}</b>`}</span>
+        ${creator.verified_info ? `<span class="badge st-pink">${esc(creator.verified_info)}</span>` : ""}
+        ${creator.followers != null ? `<span>粉丝 <b>${esc(fmtNum(creator.followers))}</b></span>` : ""}
+        ${creator.total_works != null ? `<span>投稿 <b>${esc(fmtNum(creator.total_works))}</b></span>` : ""}
+        ${creator.total_likes != null ? `<span>获赞 <b>${esc(fmtNum(creator.total_likes))}</b></span>` : ""}
+        ${creator.level ? `<span>Lv<b>${esc(creator.level)}</b></span>` : ""}
+      </div>
+      ${creator.bio ? `<div style="font-size:12.5px;color:#cbd5e1;white-space:pre-wrap;">${esc(creator.bio)}</div>` : '<div style="font-size:12px;color:var(--muted);">暂无个人签名</div>'}
+      ${worksHtml}
+    </div>` : "";
+
+  const LINK_KIND_LABELS = {
+    commercial_or_affiliate: "商业/推广",
+    code_or_project: "代码/项目",
+    social_or_doc: "资料/主页",
+    external: "外链",
+  };
+  const linksHtml = links.length ? `
+    <div class="ctx-section">
+      <h3>提取外链与商业信号 (${links.length})</h3>
+      ${links.map((l) => {
+        const safeUrl = safeHttpUrl(l.url);
+        const kindLbl = LINK_KIND_LABELS[l.kind] || l.kind || "外链";
+        return `
+        <div class="work-item" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="badge ${l.kind === "commercial_or_affiliate" ? "st-warn" : l.kind === "code_or_project" ? "st-ok" : "st-muted"}">${esc(kindLbl)}</span>
+          ${safeUrl
+            ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" style="word-break:break-all;font-size:12.5px;">${esc(l.url)}</a>`
+            : `<span style="word-break:break-all;font-size:12.5px;color:var(--muted);">${esc(l.url || "")}</span>`}
+        </div>`;
+      }).join("")}
+    </div>` : "";
+
+  const renderCmt = (c, isPinned) => `
+    <div class="cmt-item">
+      <div class="cmt-meta">
+        ${isPinned ? '<span class="badge st-warn">置顶</span>' : ""}
+        ${c.is_up ? '<span class="badge st-pink">UP主</span>' : ""}
+        <b style="color:#e2e8f0;">${esc(c.author || "用户")}</b>
+        <span>👍 ${esc(fmtNum(c.likes))}</span>
+        ${c.replies_count ? `<span>💬 ${esc(c.replies_count)}</span>` : ""}
+        <span style="margin-left:auto;">${esc((c.created_at || "").slice(0, 10))}</span>
+      </div>
+      <div class="cmt-body">${esc(c.content || "")}</div>
+    </div>`;
+
+  const commentsHtml = (pinned.length || hot.length) ? `
+    <div class="ctx-section">
+      <h3><span>评论区原声（置顶 ${pinned.length} / 热评 ${hot.length}）</span>${comm.comments_count != null ? `<span style="font-size:11.5px;font-weight:400;color:var(--muted);">共 ${esc(fmtNum(comm.comments_count))} 条</span>` : ""}</h3>
+      ${pinned.map((c) => renderCmt(c, true)).join("")}
+      ${hot.map((c) => renderCmt(c, false)).join("")}
+    </div>` : "";
+
+  const ocrHtml = ocrNotes ? `
+    <div class="ctx-section">
+      <h3>画面 OCR 增量提取</h3>
+      <details class="ocr-details">
+        <summary>展开查看 macOS Vision 提取的硬字幕校对与画面文字</summary>
+        <pre class="ocr-pre">${esc(ocrNotes)}</pre>
+      </details>
+    </div>` : "";
+
+  return `${statsHtml}${creatorHtml}${linksHtml}${commentsHtml}${ocrHtml}`;
+}
+
+function setViewingDetail(on) {
+  if (!on) closeFloatingPlayer();
+  if (isMobileView()) {
+    if (on && !document.body.classList.contains("viewing-detail")) {
+      state.listScrollY = window.scrollY;
+    }
+  }
+  $("layout").classList.toggle("viewing-detail", on);
+  document.body.classList.toggle("viewing-detail", on);
+  if (isMobileView()) {
+    window.scrollTo(0, on ? 0 : state.listScrollY || 0);
+  }
+}
+
+function patchListElapsed() {
+  const box = $("taskList");
+  if (!box) return;
+  for (const t of state.tasks) {
+    const el = box.querySelector(`[data-elapsed-id="${CSS.escape(t.task_id)}"]`);
+    if (el) el.textContent = t.elapsed_seconds ? `${Math.round(t.elapsed_seconds)}s` : "";
+  }
+}
+
+function renderList() {
+  const box = $("taskList");
+  const listKey =
+    state.selectedId +
+    "|" +
+    state.tasks
+      .map(
+        (t) =>
+          `${t.task_id}:${t.status}:${t.archived ? 1 : 0}:${t.title || ""}:${t.progress_detail || ""}:${t.elapsed_seconds ? 1 : 0}:${t.insight_summary?.value_score ?? ""}:${t.insight_summary?.content_style || ""}:${t.transcript_source || ""}`
+      )
+      .join(",");
+  if (listKey === state.lastListKey) {
+    patchListElapsed();
+    return;
+  }
+  state.lastListKey = listKey;
+  const prevScroll = box.scrollTop;
+  if (!state.tasks.length) {
+    box.innerHTML = '<div class="empty">暂无匹配任务</div>';
+    return;
+  }
+  box.innerHTML = state.tasks
+    .map((t) => {
+      const ins = t.insight_summary;
+      const shortStyle = ins?.content_style ? shortContentStyle(ins.content_style) : "";
+      const hasScore = ins && ins.value_score !== null && ins.value_score !== undefined && ins.value_score !== "";
+      const insBadges = ins
+        ? `
+          ${hasScore ? `<span class="badge st-run">★ ${esc(ins.value_score)}/10</span>` : ""}
+          ${shortStyle ? `<span class="badge st-style" title="${esc(ins.content_style)}">${esc(shortStyle)}</span>` : ""}
+        `
+        : "";
+      const isRunning = ACTIVE_SET.has(t.status);
+      const srcBadge = isRunning ? "" : sourceBadgeHtml(t.transcript_source, t.transcript_source_label);
+      const metaLeft = [
+        t.author ? `<span>${esc(t.author)}</span>` : "",
+        !ins ? `<span>${esc(t.prompt)} · ${esc(t.cli)}</span>` : "",
+      ]
+        .filter(Boolean)
+        .join("");
+      const elapsedRight = t.elapsed_seconds
+        ? `<span data-elapsed-id="${esc(t.task_id)}" style="margin-left:auto;">${Math.round(t.elapsed_seconds)}s</span>`
+        : "";
+      const subMetaRow =
+        metaLeft || elapsedRight ? `<div class="task-meta" style="margin-top:5px;">${metaLeft}${elapsedRight}</div>` : "";
+      const statusLabel = (STATUS_MAP[t.status] && STATUS_MAP[t.status][0]) || t.status;
+      const bottomLeft = ACTIVE_SET.has(t.status) ? statusLabel : t.progress_detail || statusLabel;
+      const statusBadge = t.status === "SUCCEEDED" ? "" : badgeHtml(t.status);
+      const badgeRowContent = `${statusBadge}${srcBadge}${insBadges}`.trim();
+      const badgeRow = badgeRowContent ? `<div class="task-meta">${badgeRowContent}</div>` : "";
+      return `
+        <div class="task-card ${t.task_id === state.selectedId ? "selected" : ""}" data-id="${esc(t.task_id)}">
+          <div class="task-title">${esc(t.title || t.bvid || t.source)}</div>
+          ${badgeRow}
+          ${subMetaRow}
+          <div class="task-meta" style="margin-top:4px;">
+            <span>${esc(bottomLeft)}</span>
+            <span style="margin-left:auto;">${esc(fmtTime(t.created_at))}</span>
+          </div>
+        </div>`;
+    })
+    .join("");
+  box.scrollTop = prevScroll;
+  box.querySelectorAll(".task-card").forEach((el) => {
+    el.onclick = () => selectTask(el.dataset.id, true);
+  });
+}
+
+function patchActiveDetailInPlace(task) {
+  const elapsedEl = $("activeElapsedLabel");
+  if (elapsedEl) {
+    const stLabel = (STATUS_MAP[task.status] && STATUS_MAP[task.status][0]) || task.status;
+    const elapsedSec = Math.round(task.elapsed_seconds || 0);
+    elapsedEl.textContent = `${stLabel}${elapsedSec > 0 ? `（累计耗时 ${elapsedSec}s）` : ""}`;
+  }
+  const evBox = $("activeEventsBox");
+  if (evBox && state.selectedEvents.length) {
+    const evSig = `${state.selectedEvents.length}:${state.selectedEvents[state.selectedEvents.length - 1]?.ts || ""}`;
+    if (evBox.dataset.evSig !== evSig) {
+      const nearBottom = evBox.scrollHeight - evBox.scrollTop - evBox.clientHeight < 48;
+      evBox.dataset.evSig = evSig;
+      evBox.innerHTML = state.selectedEvents
+        .map(
+          (e) =>
+            `<div class="ev-line">[${esc((e.ts || "").slice(11, 19))}] ${esc(e.stage || "")} · ${esc(e.detail || e.event_type || "")}</div>`
+        )
+        .join("");
+      if (nearBottom) evBox.scrollTop = evBox.scrollHeight;
+    }
+  }
+}
+
+function renderDetail(force = false) {
+  const pane = $("readerPane");
+  const task = state.tasks.find((t) => t.task_id === state.selectedId);
+  if (!task) {
+    state.lastDetailKey = "";
+    state.lastRenderedId = null;
+    setActiveTocUpdater(null);
+    syncFloatingPlayer(null);
+    pane.innerHTML = '<div class="empty">在左侧提交视频或选择任意历史任务查看总结</div>';
+    return;
+  }
+  const isActive = ACTIVE_SET.has(task.status);
+  const hasResult = Boolean(state.selectedResult && state.selectedResult.task.task_id === task.task_id);
+  if (state.lastRenderedId !== task.task_id) state.detailTab = "report";
+  const hasActiveEvents = isActive && !hasResult && state.selectedEvents.length > 0;
+  const detailKey = [
+    task.task_id,
+    task.status,
+    task.archived ? "a1" : "a0",
+    task.title || "",
+    task.summary_path || "",
+    task.transcript_source || "",
+    hasResult ? "1" : "0",
+    state.detailTab,
+    isActive ? (hasActiveEvents ? "ev1" : "ev0") : task.error_message || "",
+  ].join("|");
+  if (!force && detailKey === state.lastDetailKey) {
+    if (isActive && !hasResult) patchActiveDetailInPlace(task);
+    return;
+  }
+
+  const prevBody = pane.querySelector(".detail-body");
+  const sameTask = state.lastRenderedId === task.task_id;
+  const savedScroll = sameTask ? (isMobileView() ? window.scrollY : prevBody ? prevBody.scrollTop : 0) : 0;
+  state.lastDetailKey = detailKey;
+  state.lastRenderedId = task.task_id;
+
+  const safeCanonicalUrl = safeHttpUrl(task.canonical_url);
+  const videoLink = safeCanonicalUrl
+    ? `<a href="${esc(safeCanonicalUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);font-size:12px;">打开原视频 ↗</a>`
+    : "";
+  let bodyHtml = "";
+  let toc = [];
+  let tabsHtml = "";
+  if (hasResult) {
+    const resInsight = state.selectedResult.insight || null;
+    const resContext = state.selectedResult.context || null;
+    const resOcrNotes = state.selectedResult.ocr_notes || null;
+    const resTask = state.selectedResult.task || task;
+    if (resInsight || resContext || resOcrNotes) {
+      tabsHtml = `
+        <div class="detail-tabs">
+          <button class="detail-tab ${state.detailTab === "report" ? "active" : ""}" data-tab="report">深度研报</button>
+          <button class="detail-tab ${state.detailTab === "context" ? "active" : ""}" data-tab="context">数据与热评</button>
+        </div>`;
+    }
+    if (state.detailTab === "context" && (resInsight || resContext || resOcrNotes)) {
+      bodyHtml = renderContextTab(resContext, resTask, resOcrNotes);
+      toc = [];
+    } else {
+      const parsed = renderMarkdown(state.selectedResult.body_markdown, { skipTitle: task.title || "" });
+      const intelHtml = renderInsightOverview(resInsight);
+      bodyHtml = `${intelHtml}<article class="md">${parsed.html}</article>`;
+      toc = parsed.toc;
+    }
+  } else if (isActive) {
+    const stLabel = (STATUS_MAP[task.status] && STATUS_MAP[task.status][0]) || task.status;
+    const elapsedSec = Math.round(task.elapsed_seconds || 0);
+    bodyHtml = `<div class="empty" style="padding:20px 16px 8px;">${badgeHtml(task.status)}<p id="activeElapsedLabel" style="margin:10px 0 0;">${esc(stLabel)}${elapsedSec > 0 ? `（累计耗时 ${elapsedSec}s）` : ""}</p></div>`;
+  } else if (task.error_message) {
+    bodyHtml = `<div class="empty">${badgeHtml(task.status)}<p style="color:#fca5a5;margin-top:10px;">${esc(task.error_code || "ERROR")}: ${esc(task.error_message)}</p></div>`;
+  } else {
+    bodyHtml = '<div class="empty">正在加载总结内容...</div>';
+  }
+
+  const tocOpen = isTocOpen();
+  const hasTocCls = toc.length ? "has-toc" : "no-toc";
+  const tocPanelHtml = toc.length
+    ? `
+      <nav class="toc-panel" id="tocPanel">
+        ${toc.map((h, idx) => `<a class="toc-item lvl-${h.level} ${idx === 0 ? "active" : ""}" data-target="${h.id}" title="${esc(h.text)}">${esc(h.text)}</a>`).join("")}
+      </nav>`
+    : "";
+  const drawerHdrHtml = `<div class="drawer-hdr"><span>目录 (${toc.length})</span><button class="sm" id="btnCloseDrawer">✕</button></div>`;
+  const tocRailHtml = `
+    <aside class="reader-toc-rail ${tocOpen || isLandscape() ? "" : "hidden"} ${toc.length ? "" : "empty-toc"}" id="readerTocRail">
+      ${drawerHdrHtml}
+      <div class="toc-landscape-wrap">
+        <div class="toc-rail-hdr">
+          <button type="button" class="toc-toggle-btn" id="btnTocCollapse" title="收起目录" aria-label="收起目录">
+            <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="11 5 6 10 11 15"/><polyline points="16 5 11 10 16 15"/></svg>
+          </button>
+          <span class="toc-title">目录 (${toc.length})</span>
+        </div>
+        ${tocPanelHtml}
+      </div>
+      <button type="button" class="toc-expand-stub" id="btnTocExpand" title="展开目录" aria-label="展开目录">
+        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="3" y1="5" x2="12" y2="5"/><line x1="3" y1="10" x2="10" y2="10"/><line x1="3" y1="15" x2="12" y2="15"/>
+          <polyline points="13.5 7 16.8 10 13.5 13"/>
+        </svg>
+      </button>
+    </aside>`;
+  const evSig = state.selectedEvents.length
+    ? `${state.selectedEvents.length}:${state.selectedEvents[state.selectedEvents.length - 1]?.ts || ""}`
+    : "";
+  const evHtml = hasActiveEvents
+    ? `<div class="events-box" id="activeEventsBox" data-ev-sig="${esc(evSig)}">${state.selectedEvents.map((e) => `<div class="ev-line">[${esc((e.ts || "").slice(11, 19))}] ${esc(e.stage || "")} · ${esc(e.detail || e.event_type || "")}</div>`).join("")}</div>`
+    : "";
+  const tocFabHtml = toc.length
+    ? `
+      <button class="fab-btn fab-toc" id="tocFab" aria-label="打开目录" title="目录">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <circle cx="4" cy="6" r="1.2" fill="currentColor" stroke="none"/><line x1="9" y1="6" x2="20" y2="6"/>
+          <circle cx="4" cy="12" r="1.2" fill="currentColor" stroke="none"/><line x1="9" y1="12" x2="20" y2="12"/>
+          <circle cx="4" cy="18" r="1.2" fill="currentColor" stroke="none"/><line x1="9" y1="18" x2="16" y2="18"/>
+        </svg>
+      </button>`
+    : "";
+  const fabHtml = `
+    <div class="fab-stack ${tocOpen && !isLandscape() ? "hidden" : ""}" id="fabStack">
+      ${tocFabHtml}
+      <button class="fab-btn" id="backFab" aria-label="返回列表" title="返回列表">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/>
+        </svg>
+      </button>
+    </div>`;
+
+  pane.innerHTML = `
+    <div class="detail-hdr ${hasTocCls}">
+      <div class="detail-hdr-inner">
+        <div class="detail-top">
+          <h2 class="detail-title">${esc(task.title || task.bvid || task.source)}</h2>
+          <div class="task-meta" style="margin-top:6px;">
+            ${badgeHtml(task.status)}
+            ${isActive ? "" : sourceBadgeHtml(task.transcript_source, task.transcript_source_label)}
+            ${task.author ? `<span>UP: ${esc(task.author)}</span>` : ""}
+            ${task.duration_str ? `<span>时长 ${esc(task.duration_str)}</span>` : ""}
+            <span>模板: ${esc(task.prompt)}</span><span>CLI: ${esc(task.cli)}</span>${videoLink}
+          </div>
+        </div>
+        <div class="detail-actions">
+          <button class="sm" id="btnRerun">重跑</button>
+          ${isActive && !hasResult ? "" : '<button class="sm" id="btnEvents">日志</button>'}
+          ${isActive
+            ? '<button class="sm danger" id="btnCancel">中止任务</button>'
+            : task.archived
+              ? '<button class="sm" id="btnUnarchive">取消归档</button><button class="sm danger" id="btnDelete">彻底删除</button>'
+              : task.status === "SUCCEEDED"
+                ? '<button class="sm" id="btnArchive">归档</button>'
+                : '<button class="sm danger" id="btnDelete">删除</button>'}
+        </div>
+      </div>
+    </div>
+    <div class="detail-body" id="detailBody">
+      <div class="toc-backdrop ${tocOpen && !isLandscape() ? "open" : ""}" id="tocBackdrop"></div>
+      <div class="reader-wrap ${hasTocCls}" id="readerWrap">
+        ${tocRailHtml}
+        <div class="reader-main">${tabsHtml}${bodyHtml}${evHtml}</div>
+      </div>
+    </div>${fabHtml}`;
+
+  const bodyEl = $("detailBody");
+  const evBox = $("activeEventsBox");
+  if (evBox) evBox.scrollTop = evBox.scrollHeight;
+  if (savedScroll > 0) {
+    if (isMobileView()) window.scrollTo(0, savedScroll);
+    else if (bodyEl) bodyEl.scrollTop = savedScroll;
+  }
+
+  const on = (id, fn) => {
+    const el = $(id);
+    if (el) el.onclick = fn;
+  };
+  hydrateRichBlocks(pane).then(() => runActiveTocUpdate());
+  pane.querySelectorAll(".detail-tab").forEach((btn) => {
+    btn.onclick = () => {
+      const next = btn.dataset.tab || "report";
+      if (next !== state.detailTab) {
+        state.detailTab = next;
+        renderDetail(true);
+      }
+    };
+  });
+  syncFloatingPlayer(task);
+
+  if (task.bvid) {
+    const mdEl = pane.querySelector(".md");
+    if (mdEl) {
+      mdEl.addEventListener("click", (ev) => {
+        if (!isLandscape() || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+        const a = ev.target.closest("a[href]");
+        if (!a) return;
+        try {
+          const u = new URL(a.href);
+          const host = u.hostname.toLowerCase();
+          const isBili = host === "bilibili.com" || host.endsWith(".bilibili.com");
+          const tParam = u.searchParams.get("t");
+          const pParam = u.searchParams.get("p");
+          if (isBili && u.pathname.includes(task.bvid) && tParam !== null) {
+            const sec = parseInt(tParam, 10);
+            if (!Number.isNaN(sec)) {
+              ev.preventDefault();
+              openFloatingPlayer(task, sec, pParam);
+            }
+          }
+        } catch {}
+      });
+    }
+  }
+
+  on("backFab", () => { state.showToc = false; syncTocUi(); setViewingDetail(false); });
+  on("tocFab", () => { state.showToc = true; syncTocUi(); });
+  on("tocBackdrop", () => { state.showToc = false; syncTocUi(); });
+  on("btnCloseDrawer", () => { state.showToc = false; syncTocUi(); });
+  on("btnTocCollapse", () => setTocCollapsed(true));
+  on("btnTocExpand", () => setTocCollapsed(false));
+
+  setActiveTocUpdater(null);
+  if (toc.length && bodyEl) {
+    const tocLinks = Array.from(pane.querySelectorAll(".toc-item"));
+    const headings = toc.map((h) => document.getElementById(h.id)).filter(Boolean);
+    tocLinks.forEach((a) => {
+      a.onclick = () => {
+        const target = document.getElementById(a.dataset.target);
+        if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+        tocLinks.forEach((x) => x.classList.toggle("active", x === a));
+        if (!isLandscape()) { state.showToc = false; syncTocUi(); }
+      };
+    });
+    const updateActiveToc = () => {
+      if (!headings.length) return;
+      const mob = isMobileView();
+      const atBottom = mob
+        ? window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 24
+        : bodyEl.scrollTop + bodyEl.clientHeight >= bodyEl.scrollHeight - 24;
+      let activeId = atBottom ? headings[headings.length - 1].id : headings[0]?.id || "";
+      if (!atBottom) {
+        const top = mob ? 72 : bodyEl.getBoundingClientRect().top + 36;
+        for (const h of headings) {
+          if (h.getBoundingClientRect().top <= top) activeId = h.id;
+          else break;
+        }
+      }
+      tocLinks.forEach((x) => x.classList.toggle("active", x.dataset.target === activeId));
+    };
+    setActiveTocUpdater(updateActiveToc);
+    updateActiveToc();
+  }
+  if (bodyEl) bodyEl.addEventListener("scroll", scheduleScrollSync, { passive: true });
+  updateScrollTopBtn();
+
+  on("btnRerun", () => {
+    state.rerunTaskId = task.task_id;
+    $("rerunCli").value = task.cli;
+    $("rerunModel").value = task.model || "";
+    $("rerunModal").classList.add("open");
+  });
+  on("btnEvents", async () => {
+    state.showEvents = true;
+    $("eventsModalMeta").innerHTML = badgeHtml(task.status);
+    $("eventsModalBody").innerHTML = '<div class="empty" style="padding:24px 0;">加载中...</div>';
+    $("eventsModal").classList.add("open");
+    const ok = await fetchEvents(task.task_id);
+    renderEventsModal(task, ok);
+  });
+
+  const bindAction = (btnId, handler) => {
+    const el = $(btnId);
+    if (!el) return;
+    el.onclick = async () => {
+      if (el.disabled) return;
+      el.disabled = true;
+      try { await handler(); }
+      catch (e) { if (!e.isAbort) toast(e.message || "操作失败"); }
+      finally { if (el.isConnected) el.disabled = false; }
+    };
+  };
+  bindAction("btnCancel", async () => {
+    await api(`/api/tasks/${encodeURIComponent(task.task_id)}/cancel`, { method: "POST" });
+    toast("已发送中止请求");
+    await refreshAll();
+  });
+  bindAction("btnArchive", async () => {
+    await api(`/api/tasks/${encodeURIComponent(task.task_id)}/archive`, { method: "POST" });
+    state.selectedId = null; state.selectedResult = null; setViewingDetail(false);
+    toast("已归档，可在「已归档」中找回");
+    await refreshAll();
+  });
+  bindAction("btnUnarchive", async () => {
+    await api(`/api/tasks/${encodeURIComponent(task.task_id)}/unarchive`, { method: "POST" });
+    state.selectedId = null; state.selectedResult = null; setViewingDetail(false);
+    toast("已取消归档，恢复至主列表");
+    await refreshAll();
+  });
+  bindAction("btnDelete", async () => {
+    const msg =
+      task.status === "SUCCEEDED"
+        ? "将彻底删除该记录及本地笔记目录，无法恢复，确认？"
+        : "确认删除这条任务记录？";
+    if (!confirm(msg)) return;
+    await api(`/api/tasks/${encodeURIComponent(task.task_id)}`, { method: "DELETE" });
+    state.selectedId = null; state.selectedResult = null; setViewingDetail(false);
+    toast(task.status === "SUCCEEDED" ? "已彻底删除记录与本地笔记" : "已删除任务记录");
+    await refreshAll();
+  });
+}
+
+function renderEventsModal(task, loadedOk = true) {
+  if (!state.showEvents) return;
+  if (task) $("eventsModalMeta").innerHTML = badgeHtml(task.status);
+  const box = $("eventsModalBody");
+  if (!loadedOk) {
+    box.innerHTML = '<div class="empty" style="padding:28px 0;color:#fca5a5;">日志加载失败，请稍后重试</div>';
+    return;
+  }
+  if (!state.selectedEvents.length) {
+    box.innerHTML = '<div class="empty" style="padding:28px 0;">暂无执行日志</div>';
+    return;
+  }
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  box.innerHTML = state.selectedEvents
+    .map(
+      (e) =>
+        `<div class="ev-line">[${esc((e.ts || "").slice(11, 19))}] <strong>${esc(e.stage || "-")}</strong> · ${esc(e.detail || e.event_type || "")}</div>`
+    )
+    .join("");
+  if (nearBottom) box.scrollTop = box.scrollHeight;
+}
+
+function closeEventsModal() {
+  state.showEvents = false;
+  $("eventsModal").classList.remove("open");
+}
+
+async function fetchEvents(id) {
+  if (state.eventsAbort) state.eventsAbort.abort();
+  const ac = new AbortController();
+  state.eventsAbort = ac;
+  const seq = ++state.eventsSeq;
+  try {
+    const d = await api(`/api/tasks/${encodeURIComponent(id)}/events?tail=120`, { signal: ac.signal });
+    if (seq !== state.eventsSeq || state.selectedId !== id) return true;
+    state.selectedEvents = d.events || [];
+    return true;
+  } catch (e) {
+    if (e.isAbort) return true;
+    if (seq === state.eventsSeq && state.selectedId === id) state.selectedEvents = [];
+    return false;
+  }
+}
+
+async function selectTask(id, openMobile = false) {
+  if (state.selectAbort) state.selectAbort.abort();
+  const ac = new AbortController();
+  state.selectAbort = ac;
+  const seq = ++state.selectSeq;
+  state.selectedId = id;
+  state.selectedResult = null;
+  state.selectedEvents = [];
+  if (openMobile) {
+    setViewingDetail(true);
+    if (!isMobileView() && !isSidebarPinned()) closeSidebarPeek();
+  }
+  renderList();
+  renderDetail();
+  const task = state.tasks.find((t) => t.task_id === id);
+  if (!task) return;
+  if (task.summary_path) {
+    try {
+      const res = await api(`/api/tasks/${encodeURIComponent(id)}/result`, { signal: ac.signal });
+      if (seq !== state.selectSeq || state.selectedId !== id) return;
+      state.selectedResult = res;
+    } catch (e) {
+      if (e.isAbort) return;
+      toast(e.message);
+    }
+  }
+  if (seq !== state.selectSeq || state.selectedId !== id) return;
+  if (state.showEvents || ACTIVE_SET.has(task.status)) await fetchEvents(id);
+  if (seq !== state.selectSeq || state.selectedId !== id) return;
+  renderDetail();
+}
+
+function schedulePoll() {
+  clearTimeout(state.pollTimer);
+  if (document.hidden) return;
+  const hasActive = state.tasks.some((t) => ACTIVE_SET.has(t.status));
+  state.pollTimer = setTimeout(() => refreshAll(true), hasActive ? 3000 : 15000);
+}
+
+async function refreshAll(silent = false) {
+  if (silent && document.hidden) return;
+  if (state.listAbort) state.listAbort.abort();
+  const ac = new AbortController();
+  state.listAbort = ac;
+  const seq = ++state.listSeq;
+  const qs = new URLSearchParams({ limit: "200" });
+  if (state.query) qs.set("q", state.query);
+  if (state.statusFilter) qs.set("status", state.statusFilter);
+  let authBlocked = false;
+  try {
+    const data = await api(`/api/tasks?${qs.toString()}`, { signal: ac.signal });
+    if (seq !== state.listSeq) return;
+    state.pollFailures = 0;
+    state.tasks = data.items || [];
+    renderList();
+    const curId = state.selectedId;
+    const cur = state.tasks.find((t) => t.task_id === curId);
+    if (cur) {
+      if (cur.summary_path && (!state.selectedResult || state.selectedResult.task.task_id !== cur.task_id)) {
+        const res = await api(`/api/tasks/${encodeURIComponent(cur.task_id)}/result`, { signal: ac.signal });
+        if (seq !== state.listSeq || state.selectedId !== curId) return;
+        state.selectedResult = res;
+      }
+      if (state.showEvents || ACTIVE_SET.has(cur.status)) {
+        const evOk = await fetchEvents(cur.task_id);
+        if (seq !== state.listSeq || state.selectedId !== curId) return;
+        if (state.showEvents) renderEventsModal(cur, evOk);
+      }
+      renderDetail();
+    } else if (curId) {
+      renderDetail();
+    }
+  } catch (e) {
+    if (e.isAbort) return;
+    if (e.isAuth) {
+      authBlocked = true;
+      if (!silent) toast(e.message);
+    } else {
+      state.pollFailures = (state.pollFailures || 0) + 1;
+      if (!silent || !e.isNetwork || state.pollFailures === 3) {
+        toast(e.message);
+      }
+    }
+  }
+  if (!authBlocked) schedulePoll();
+}
+
+async function handleIncomingShare() {
+  const qs = new URLSearchParams(window.location.search);
+  const parts = [qs.get("share_url"), qs.get("share_text"), qs.get("share_title")]
+    .map((s) => (s || "").trim())
+    .filter(Boolean);
+  if (!parts.length) return false;
+  history.replaceState({}, "", window.location.pathname);
+  const source = Array.from(new Set(parts)).join(" ");
+  toast("已接收分享，正在提交总结...");
+  try {
+    const res = await api("/api/tasks", {
+      method: "POST",
+      body: JSON.stringify({
+        source,
+        prompt: state.config.default_prompt,
+        cli: state.config.default_cli,
+        model: null,
+        reuse_transcript: true,
+      }),
+    });
+    toast(res.deduplicated ? "已有相同任务正在执行，已直接定位" : "已接收分享并入队总结");
+    await refreshAll();
+    selectTask(res.task.task_id, true);
+  } catch (e) {
+    $("sourceInput").value = source;
+    setViewingDetail(false);
+    toast(`分享提交失败：${e.message}`);
+  }
+  return true;
+}
+
+async function reloadAppData() {
+  try {
+    state.config = await api("/api/config");
+    populateSelects();
+  } catch (e) {
+    if (!e.isAbort) toast(e.message);
+  }
+  refreshBiliAuthStatus();
+  await refreshAll();
+}
+
+function bindGlobalEvents() {
+  $("submitForm").onsubmit = async (ev) => {
+    ev.preventDefault();
+    const src = $("sourceInput").value.trim();
+    if (!src) return;
+    $("btnSubmit").disabled = true;
+    try {
+      const res = await api("/api/tasks", {
+        method: "POST",
+        body: JSON.stringify({
+          source: src,
+          prompt: state.config.default_prompt,
+          cli: $("cliSelect").value,
+          model: $("modelInput").value.trim() || null,
+          reuse_transcript: true,
+        }),
+      });
+      $("sourceInput").value = "";
+      toast(res.deduplicated ? "已有相同任务正在执行，已直接定位" : "任务已入队，后台开始总结");
+      await refreshAll();
+      selectTask(res.task.task_id, true);
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      $("btnSubmit").disabled = false;
+    }
+  };
+
+  let searchTimer = null;
+  $("searchInput").oninput = (e) => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      state.query = e.target.value.trim();
+      refreshAll();
+    }, 250);
+  };
+
+  $("statusFilters")
+    .querySelectorAll(".chip")
+    .forEach((ch) => {
+      ch.onclick = () => {
+        $("statusFilters")
+          .querySelectorAll(".chip")
+          .forEach((x) => x.classList.remove("active"));
+        ch.classList.add("active");
+        state.statusFilter = ch.dataset.status || "";
+        refreshAll();
+      };
+    });
+
+  $("btnToken").onclick = () => {
+    $("tokenInput").value = getToken();
+    $("tokenModal").classList.add("open");
+  };
+  $("btnTokenCancel").onclick = () => $("tokenModal").classList.remove("open");
+  $("tokenModal").onclick = (ev) => {
+    if (ev.target === $("tokenModal")) $("tokenModal").classList.remove("open");
+  };
+  $("btnTokenSave").onclick = () => {
+    setToken($("tokenInput").value.trim());
+    $("tokenModal").classList.remove("open");
+    reloadAppData();
+  };
+
+  $("btnEventsClose").onclick = closeEventsModal;
+  $("eventsModal").onclick = (ev) => {
+    if (ev.target === $("eventsModal")) closeEventsModal();
+  };
+
+  $("btnRerunCancel").onclick = () => $("rerunModal").classList.remove("open");
+  $("rerunModal").onclick = (ev) => {
+    if (ev.target === $("rerunModal")) $("rerunModal").classList.remove("open");
+  };
+  $("btnRerunConfirm").onclick = async () => {
+    if (!state.rerunTaskId) return;
+    const btn = $("btnRerunConfirm");
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try {
+      const r = await api(`/api/tasks/${encodeURIComponent(state.rerunTaskId)}/rerun`, {
+        method: "POST",
+        body: JSON.stringify({
+          prompt: state.config.default_prompt,
+          cli: $("rerunCli").value,
+          model: $("rerunModel").value.trim() || null,
+          reuse_transcript: true,
+        }),
+      });
+      $("rerunModal").classList.remove("open");
+      toast("重跑任务已入队");
+      await refreshAll();
+      selectTask(r.task.task_id, true);
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  window.addEventListener("keydown", (ev) => {
+    if ((ev.metaKey || ev.ctrlKey) && (ev.code === "Backslash" || ev.key === "\\")) {
+      if (!isMobileView()) {
+        ev.preventDefault();
+        setSidebarPinned(!isSidebarPinned(), false);
+      }
+      return;
+    }
+    if (ev.key === "Escape") {
+      if ($("mermaidModal").classList.contains("open")) { closeMermaidLightbox(); return; }
+      if ($("tokenModal").classList.contains("open")) { $("tokenModal").classList.remove("open"); return; }
+      if ($("rerunModal").classList.contains("open")) { $("rerunModal").classList.remove("open"); return; }
+      if (state.showEvents) { closeEventsModal(); return; }
+      if ($("biliAuthModal").classList.contains("open")) { closeBiliAuthModal(); return; }
+      if (!isLandscape() && state.showToc) { state.showToc = false; syncTocUi(); return; }
+      if ($("layout").classList.contains("sidebar-peek")) { closeSidebarPeek(); }
+    }
+  });
+
+  let resizeRafPending = false;
+  window.addEventListener("resize", () => {
+    if (resizeRafPending) return;
+    resizeRafPending = true;
+    requestAnimationFrame(() => {
+      resizeRafPending = false;
+      const land = isLandscape();
+      if (land !== state.lastLandscape) {
+        state.lastLandscape = land;
+        state.showToc = null;
+        if (!land) closeFloatingPlayer();
+        syncTocUi();
+      }
+      if (fpState.expanded) applyFloatingPlayerPos();
+      updateScrollTopBtn();
+    });
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      clearTimeout(state.pollTimer);
+    } else {
+      const now = Date.now();
+      if (now - state.lastVisibleRefreshAt > 1500) {
+        state.lastVisibleRefreshAt = now;
+        refreshAll(true);
+        refreshBiliAuthStatus();
+      } else {
+        schedulePoll();
+      }
+    }
+  });
+}
+
+async function init() {
+  initMermaidLightbox();
+  initFloatingPlayer();
+  initSidebar();
+  initBiliAuth();
+  bindGlobalEvents();
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+  await reloadAppData();
+  const handled = await handleIncomingShare();
+  if (!handled && !state.selectedId && state.tasks.length && window.innerWidth > 860) {
+    selectTask(state.tasks[0].task_id, false);
+  }
+}
+
+init();
