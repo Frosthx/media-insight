@@ -23,6 +23,14 @@ SUPPORTED_CLIS = ("opencode", "pi", "agy")
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
+# Server-only secrets/config stripped from untrusted AI CLI child processes
+_STRIPPED_SERVER_ENV_KEYS = (
+    "BILI_API_TOKEN",
+    "MEDIA_INSIGHT_API_TOKEN",
+    "BILI_COOKIES_FILE",
+    "BILI_COOKIES_FROM_BROWSER",
+)
+
 
 class RunnerError(RuntimeError):
     """Raised when invoking the configured AI CLI fails."""
@@ -41,6 +49,7 @@ class NormalizedEvent:
     kind: str  # step_start | thinking | tool_call | tool_result | text | step_finish | error | raw
     summary: str = ""
     assistant_text: str = ""
+    is_delta: bool = False
     tokens: dict[str, int] = field(default_factory=dict)
     data: dict[str, Any] = field(default_factory=dict)
 
@@ -267,7 +276,7 @@ def _parse_pi_event(payload: dict[str, Any]) -> NormalizedEvent:
         delta_type = str(delta.get("type") or "")
         if delta_type == "text_delta":
             chunk = str(delta.get("delta") or "")
-            return NormalizedEvent(kind="text", summary="", assistant_text=chunk)
+            return NormalizedEvent(kind="text", summary="", assistant_text=chunk, is_delta=True)
         if delta_type == "thinking_start":
             return NormalizedEvent(kind="thinking", summary="开始思考...")
         if delta_type == "thinking_end":
@@ -339,8 +348,9 @@ def _parse_agy_event(payload: dict[str, Any]) -> NormalizedEvent:
                     str(c.get("text") or "") for c in content if isinstance(c, dict) and c.get("type") == "text"
                 )
         if text:
-            summary = f"收到模型回复（{len(text)} 字符）" if ev_type != "delta" else ""
-            return NormalizedEvent(kind="text", summary=summary, assistant_text=text)
+            is_delta = ev_type == "delta"
+            summary = f"收到模型回复（{len(text)} 字符）" if not is_delta else ""
+            return NormalizedEvent(kind="text", summary=summary, assistant_text=text, is_delta=is_delta)
         if ev_type == "result":
             return NormalizedEvent(kind="step_finish", summary="执行完成")
 
@@ -440,7 +450,8 @@ def run_cli_summarizer(
 
     stdout_raw_chunks: list[str] = []
     stderr_raw_chunks: list[str] = []
-    extracted_texts: list[str] = []
+    delta_chunks: list[str] = []
+    final_messages: list[str] = []
     total_tokens = {"input": 0, "output": 0, "reasoning": 0}
 
     state_lock = threading.Lock()
@@ -449,6 +460,7 @@ def run_cli_summarizer(
     last_display_mono = start_mono
     last_phase_hint = "初始化 / 思考中"
     timeout_error: list[RunnerTimeoutError] = []
+    log_closed = False
     stop_monitor = threading.Event()
 
     with log_path.open("w", encoding="utf-8") as log_file:
@@ -456,6 +468,8 @@ def run_cli_summarizer(
         log_file.flush()
 
         child_env = os.environ.copy()
+        for secret_key in _STRIPPED_SERVER_ENV_KEYS:
+            child_env.pop(secret_key, None)
         child_env["PWD"] = str(task_dir.resolve())
 
         proc = subprocess.Popen(
@@ -482,13 +496,17 @@ def run_cli_summarizer(
                     event = parse_cli_event(cli, line)
                     with state_lock:
                         stdout_raw_chunks.append(line)
-                        log_file.write(line)
-                        log_file.flush()
+                        if not log_closed:
+                            log_file.write(line)
+                            log_file.flush()
                         last_activity_mono = now
 
                         if event:
                             if event.assistant_text:
-                                extracted_texts.append(event.assistant_text)
+                                if event.is_delta:
+                                    delta_chunks.append(event.assistant_text)
+                                else:
+                                    final_messages.append(event.assistant_text)
                             if event.tokens:
                                 for k in ("input", "output", "reasoning"):
                                     total_tokens[k] += int(event.tokens.get(k) or 0)
@@ -521,8 +539,9 @@ def run_cli_summarizer(
                     now = time.monotonic()
                     with state_lock:
                         stderr_raw_chunks.append(line)
-                        log_file.write(f"[stderr] {line}")
-                        log_file.flush()
+                        if not log_closed:
+                            log_file.write(f"[stderr] {line}")
+                            log_file.flush()
                         last_activity_mono = now
             finally:
                 pipe.close()
@@ -541,17 +560,20 @@ def run_cli_summarizer(
 
                 # Check output file growth as a real liveness indicator too
                 file_note = ""
-                if output_file.exists():
+                try:
                     st = output_file.stat()
                     if (before_mtime is None or st.st_mtime > before_mtime) and st.st_size > 0:
                         file_note = f"，已检测到 {output_filename} ({st.st_size} 字节)"
+                except OSError:
+                    pass
 
                 if timeout > 0 and elapsed >= timeout:
                     err = RunnerTimeoutError(
                         f"CLI '{cli}' 超过总时长上限（{timeout}s），已中止进程组。日志: {log_path}",
                         error_code="CLI_HARD_TIMEOUT",
                     )
-                    timeout_error.append(err)
+                    with state_lock:
+                        timeout_error.append(err)
                     _terminate_process_group(proc)
                     return
 
@@ -561,7 +583,8 @@ def run_cli_summarizer(
                         f"已中止进程组。详细日志: {log_path}",
                         error_code="CLI_IDLE_TIMEOUT",
                     )
-                    timeout_error.append(err)
+                    with state_lock:
+                        timeout_error.append(err)
                     _terminate_process_group(proc)
                     return
 
@@ -614,37 +637,50 @@ def run_cli_summarizer(
                 tracker.set_pid(None)
 
         elapsed = time.monotonic() - start_mono
-        stdout_text = "".join(stdout_raw_chunks)
-        stderr_text = "".join(stderr_raw_chunks)
+        with state_lock:
+            stdout_text = "".join(stdout_raw_chunks)
+            stderr_text = "".join(stderr_raw_chunks)
+            recorded_timeout = timeout_error[0] if timeout_error else None
+            final_msgs_snapshot = list(final_messages)
+            delta_snapshot = list(delta_chunks)
 
-        if timeout_error:
-            log_file.write(
-                f"\n===== SUMMARY =====\nStatus: TIMEOUT ({timeout_error[0].error_code})\n"
-                f"DurationSeconds: {elapsed:.2f}\n"
-            )
-            raise timeout_error[0]
+        if recorded_timeout is not None:
+            with state_lock:
+                log_file.write(
+                    f"\n===== SUMMARY =====\nStatus: TIMEOUT ({recorded_timeout.error_code})\n"
+                    f"DurationSeconds: {elapsed:.2f}\n"
+                )
+                log_closed = True
+            raise recorded_timeout
 
         file_written = False
-        if output_file.exists() and output_file.stat().st_size > 0:
-            if before_mtime is None or output_file.stat().st_mtime > before_mtime:
+        try:
+            st_out = output_file.stat()
+            if st_out.st_size > 0 and (before_mtime is None or st_out.st_mtime > before_mtime):
                 file_written = True
+        except OSError:
+            file_written = False
 
         used_fallback = False
         if not file_written and returncode == 0:
-            # Prefer structured assistant text extracted from JSON events
-            fallback_body = "\n\n".join(t.strip() for t in extracted_texts if t.strip()).strip()
+            # Prefer complete assistant messages; fall back to concatenated streaming deltas
+            fallback_body = "\n\n".join(t.strip() for t in final_msgs_snapshot if t.strip()).strip()
+            if not fallback_body:
+                fallback_body = "".join(delta_snapshot).strip()
             if fallback_body:
                 output_file.write_text(fallback_body + "\n", encoding="utf-8")
                 file_written = True
                 used_fallback = True
 
-        log_file.write(
-            f"\n===== SUMMARY =====\n"
-            f"ExitCode: {returncode}\n"
-            f"DurationSeconds: {elapsed:.2f}\n"
-            f"UsedStdoutFallback: {used_fallback}\n"
-            f"Tokens: {json.dumps(total_tokens)}\n"
-        )
+        with state_lock:
+            log_file.write(
+                f"\n===== SUMMARY =====\n"
+                f"ExitCode: {returncode}\n"
+                f"DurationSeconds: {elapsed:.2f}\n"
+                f"UsedStdoutFallback: {used_fallback}\n"
+                f"Tokens: {json.dumps(total_tokens)}\n"
+            )
+            log_closed = True
 
     if returncode != 0:
         raise RunnerError(

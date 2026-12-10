@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import re
@@ -25,6 +26,7 @@ from core.sources.bilibili_auth import (
     get_cached_qr_poll,
     refresh_bilibili_cookies_if_needed,
     start_qr_background_watcher,
+    stop_qr_background_watcher,
 )
 from core.transcribers import TRANSCRIPT_SOURCE_LABELS, infer_transcript_source
 
@@ -38,6 +40,21 @@ logger = logging.getLogger("bili.server")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = PROJECT_ROOT / "static"
 FRONTMATTER_RE = re.compile(r"\A---\s*\n.*?\n---\s*\n+", re.DOTALL)
+MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
+
+
+def _normalize_model(raw: Optional[str]) -> Optional[str]:
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if not MODEL_NAME_RE.fullmatch(cleaned):
+        raise HTTPException(
+            status_code=400,
+            detail="模型名称格式不合法（仅允许字母、数字及 ._:/@-，且不能以 - 开头）",
+        )
+    return cleaned
 
 
 class CreateTaskRequest(BaseModel):
@@ -106,11 +123,17 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             settings.media_ttl_days,
             settings.media_cleanup_hour,
         )
+        if settings.host not in {"127.0.0.1", "localhost", "::1"} and not settings.api_token:
+            logger.warning(
+                "SECURITY WARNING: server listening on %s without BILI_API_TOKEN set!",
+                settings.host,
+            )
         media_cleaner.start()
         worker_pool.start()
         try:
             yield
         finally:
+            stop_qr_background_watcher()
             worker_pool.stop()
             media_cleaner.stop()
             logger.info("server stopped")
@@ -131,14 +154,24 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         token = settings.api_token
         if not token:
             return
-        if x_api_key and x_api_key == token:
+        if x_api_key and hmac.compare_digest(x_api_key, token):
             return
-        if authorization and authorization.startswith("Bearer ") and authorization[7:] == token:
+        if authorization and authorization.startswith("Bearer ") and hmac.compare_digest(authorization[7:], token):
             return
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="缺少或无效的访问令牌（X-API-Key / Bearer Token）",
         )
+
+    def _resolve_in_notes_dir(raw_path: str) -> Optional[Path]:
+        try:
+            resolved = Path(raw_path).resolve()
+            notes_root = settings.notes_dir.resolve()
+            if resolved == notes_root or resolved.is_relative_to(notes_root):
+                return resolved
+        except OSError:
+            return None
+        return None
 
     # ---------- Static PWA Pages ----------
     @app.get("/", include_in_schema=False)
@@ -215,22 +248,8 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         except FetchError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        model = req.model.strip() if req.model and req.model.strip() else None
-        existing = store.find_active_duplicate(
-            bvid=bvid,
-            canonical_url=canonical_url,
-            part=part or 1,
-            prompt=prompt,
-            cli=cli,
-            model=model,
-        )
-        if existing:
-            return JSONResponse(
-                status_code=status.HTTP_200_OK,
-                content={"deduplicated": True, "task": existing},
-            )
-
-        task = store.create_task(
+        model = _normalize_model(req.model)
+        task, deduplicated = store.create_or_get_active_task(
             source=req.source.strip(),
             canonical_url=canonical_url,
             bvid=bvid,
@@ -241,6 +260,11 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             reuse_transcript=req.reuse_transcript,
             enable_ocr=req.enable_ocr,
         )
+        if deduplicated:
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={"deduplicated": True, "task": task},
+            )
         worker_pool.notify()
         return JSONResponse(
             status_code=status.HTTP_202_ACCEPTED,
@@ -310,8 +334,8 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         summary_path_raw = task.get("summary_path")
         if not summary_path_raw:
             raise HTTPException(status_code=409, detail=f"任务尚未产出总结（当前状态: {task['status']}）")
-        summary_path = Path(summary_path_raw)
-        if not summary_path.is_file():
+        summary_path = _resolve_in_notes_dir(summary_path_raw)
+        if not summary_path or not summary_path.is_file():
             raise HTTPException(status_code=404, detail="本地总结文件不存在或已被移动")
 
         raw_markdown = summary_path.read_text(encoding="utf-8", errors="replace")
@@ -321,7 +345,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         insight_data: Optional[dict[str, Any]] = None
         ocr_notes_text: Optional[str] = None
         task_dir_raw = task.get("task_dir")
-        base_dir = Path(task_dir_raw) if task_dir_raw else None
+        base_dir = _resolve_in_notes_dir(task_dir_raw) if task_dir_raw else None
         if base_dir:
             ctx_path = base_dir / "context.json"
             if ctx_path.is_file():
@@ -358,8 +382,8 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         task = store.get_task(task_id)
         if not task or not task.get("summary_path"):
             raise HTTPException(status_code=404, detail="总结文件不存在")
-        path = Path(task["summary_path"])
-        if not path.is_file():
+        path = _resolve_in_notes_dir(task["summary_path"])
+        if not path or not path.is_file():
             raise HTTPException(status_code=404, detail="本地总结文件不存在")
         dl_name = f"{task.get('bvid') or task_id}_{path.name}"
         return FileResponse(path, media_type="text/markdown; charset=utf-8", filename=dl_name)
@@ -375,7 +399,9 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         task_dir_raw = task.get("task_dir")
         if not task_dir_raw:
             return {"events": []}
-        base_dir = Path(task_dir_raw)
+        base_dir = _resolve_in_notes_dir(task_dir_raw)
+        if not base_dir:
+            return {"events": []}
         per_task_events = base_dir / f"events_{task_id}.jsonl"
         legacy_events = base_dir / "events.jsonl"
 
@@ -429,17 +455,18 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         if prompt not in builtin_prompts:
             raise HTTPException(status_code=400, detail=f"未找到内置模板: {prompt}")
 
+        resolved_model = _normalize_model(req.model) if req.model is not None else _normalize_model(old.get("model"))
         new_task = store.create_task(
             source=old["canonical_url"] or old["source"],
             canonical_url=old["canonical_url"] or old["source"],
             bvid=old.get("bvid"),
             part=int(old.get("part") or 1),
             cli=cli,
-            model=req.model if req.model is not None else old.get("model"),
+            model=resolved_model,
             prompt=prompt,
             reuse_transcript=req.reuse_transcript,
             enable_ocr=req.enable_ocr,
-            task_dir=old.get("task_dir"),
+            task_dir=None,
             title=old.get("title"),
             author=old.get("author"),
             duration_str=old.get("duration_str"),
@@ -500,7 +527,11 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
                         removed_dir = True
                     elif summary_path_raw:
                         sp = Path(summary_path_raw).resolve()
-                        if sp.parent == target_dir and sp.is_file():
+                        if (
+                            sp.parent == target_dir
+                            and sp.is_file()
+                            and store.count_tasks_with_summary_path(summary_path_raw, task_id) == 0
+                        ):
                             sp.unlink()
                             removed_file = True
             except OSError as exc:

@@ -214,10 +214,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func notify(_ text: String) {
-        let escaped = text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        p.arguments = ["-e", "display notification \"\(escaped)\" with title \"MediaInsight\""]
+        p.arguments = [
+            "-e", "on run argv",
+            "-e", "display notification (item 1 of argv) with title \"MediaInsight\"",
+            "-e", "end run",
+            "--", text,
+        ]
         try? p.run()
     }
 

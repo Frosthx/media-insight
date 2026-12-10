@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-import sys
+import os
+import tempfile
 import threading
 import time
 from datetime import datetime
@@ -74,12 +75,25 @@ class TaskTracker:
     def _save_state_locked(self) -> None:
         self.state["updated_at"] = _now_iso()
         self.state["elapsed_seconds"] = round(time.monotonic() - self._start_mono, 2)
-        tmp_path = self.state_path.with_suffix(".json.tmp")
-        tmp_path.write_text(
-            json.dumps(self.state, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        tmp_path.replace(self.state_path)
+        payload = json.dumps(self.state, ensure_ascii=False, indent=2) + "\n"
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(self.state_path.parent),
+                prefix=f".{self.state_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = Path(fh.name)
+                fh.write(payload)
+                fh.flush()
+            os.replace(tmp_path, self.state_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
 
     def _append_event_locked(
         self,

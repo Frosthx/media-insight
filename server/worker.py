@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import sys
@@ -58,7 +59,35 @@ class TaskWorkerPool:
         self._wakeup = threading.Event()
         self._threads: list[threading.Thread] = []
         self._canceled_ids: set[str] = set()
+        self._active_pids: dict[str, int] = {}
         self._cancel_lock = threading.Lock()
+        self._dir_alloc_lock = threading.Lock()
+
+    @staticmethod
+    def _signal_pgid(pid: int, sig: int) -> None:
+        try:
+            os.killpg(int(pid), sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                os.kill(int(pid), sig)
+            except OSError:
+                pass
+
+    @classmethod
+    def _terminate_pgid_with_escalation(cls, pid: int, grace_seconds: float = 3.0) -> None:
+        cls._signal_pgid(pid, signal.SIGTERM)
+
+        def _escalate() -> None:
+            deadline = time.monotonic() + grace_seconds
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(int(pid), 0)
+                except OSError:
+                    return
+                time.sleep(0.2)
+            cls._signal_pgid(pid, signal.SIGKILL)
+
+        threading.Thread(target=_escalate, name=f"kill-pgid-{pid}", daemon=True).start()
 
     def start(self) -> None:
         self._stop_event.clear()
@@ -70,43 +99,43 @@ class TaskWorkerPool:
     def stop(self) -> None:
         self._stop_event.set()
         self._wakeup.set()
+        with self._cancel_lock:
+            pids = list(self._active_pids.values())
+        for pid in pids:
+            self._signal_pgid(pid, signal.SIGTERM)
         for t in self._threads:
             t.join(timeout=3.0)
+        # Escalate SIGKILL to any orphaned child process group still alive on shutdown
+        with self._cancel_lock:
+            remaining_pids = set(pids) | set(self._active_pids.values())
+            self._active_pids.clear()
+        for pid in remaining_pids:
+            try:
+                os.kill(int(pid), 0)
+                self._signal_pgid(pid, signal.SIGKILL)
+            except OSError:
+                pass
         self._threads.clear()
 
     def notify(self) -> None:
         self._wakeup.set()
 
     def cancel_task(self, task_id: str) -> Optional[dict[str, Any]]:
-        task = self.store.get_task(task_id)
+        # Fast path: atomically cancel if still QUEUED (prevents TOCTOU with worker claim & avoids leaking _canceled_ids)
+        task, canceled_from_queue = self.store.cancel_queued_task(task_id)
         if not task:
             return None
+        if canceled_from_queue:
+            return task
         if task["status"] not in ACTIVE_STATUSES:
             return task
 
         with self._cancel_lock:
             self._canceled_ids.add(task_id)
+            pid = self._active_pids.get(task_id) or task.get("pid")
 
-        if task["status"] == "QUEUED":
-            return self.store.update_task(
-                task_id,
-                status="CANCELED",
-                current_stage="canceled",
-                progress_detail="用户已取消任务",
-                error_code="USER_CANCELED",
-                error_message="用户取消了排队中的任务",
-                finished_at=now_iso(),
-            )
-
-        pid = task.get("pid")
         if pid:
-            try:
-                os.killpg(int(pid), signal.SIGTERM)
-            except (ProcessLookupError, PermissionError, OSError):
-                try:
-                    os.kill(int(pid), signal.SIGTERM)
-                except OSError:
-                    pass
+            self._terminate_pgid_with_escalation(int(pid), grace_seconds=3.0)
 
         return self.store.update_task(
             task_id,
@@ -165,39 +194,54 @@ class TaskWorkerPool:
                         )
             except Exception as exc:  # noqa: BLE001
                 logger.exception("task=%s unexpected error: %s", task["task_id"], exc)
-                self.store.update_task(
-                    task["task_id"],
-                    status="FAILED",
-                    pid=None,
-                    error_code="UNEXPECTED_ERROR",
-                    error_message=str(exc),
-                    progress_detail=f"异常失败: {exc}",
-                    finished_at=now_iso(),
-                )
+                if not self._is_canceled(task["task_id"]):
+                    self.store.update_task(
+                        task["task_id"],
+                        guard_not_canceled=True,
+                        status="FAILED",
+                        pid=None,
+                        error_code="UNEXPECTED_ERROR",
+                        error_message=str(exc),
+                        progress_detail=f"异常失败: {exc}",
+                        finished_at=now_iso(),
+                    )
             finally:
                 with self._cancel_lock:
                     self._canceled_ids.discard(task["task_id"])
+                    self._active_pids.pop(task["task_id"], None)
 
     def _find_reusable_dir(self, bvid: str, part: int) -> Optional[Path]:
-        """Find the newest existing task directory for (bvid, part) with a valid transcript."""
-        suffix = f"_{bvid}" if part <= 1 else f"_{bvid}_p{part}"
+        """Find the newest existing task directory for exact (bvid, part) with a valid transcript."""
+        part_num = max(1, int(part or 1))
+        if part_num <= 1:
+            pattern = re.compile(rf"^\d{{8}}_{re.escape(bvid)}(?!_p\d+)(?:_[0-9A-Za-z-]+)?$")
+        else:
+            pattern = re.compile(rf"^\d{{8}}_{re.escape(bvid)}_p{part_num}(?:_[0-9A-Za-z-]+)?$")
+
         candidates: list[Path] = []
         for entry in self.settings.notes_dir.iterdir():
             if not entry.is_dir():
                 continue
-            name = entry.name
-            if name.endswith(suffix) or f"{suffix}_" in name:
-                meta = entry / "metadata.json"
-                tr = entry / "transcript.txt"
-                if meta.is_file() and tr.is_file() and tr.stat().st_size > 0:
-                    candidates.append(entry)
+            if not pattern.match(entry.name):
+                continue
+            meta_file = entry / "metadata.json"
+            tr_file = entry / "transcript.txt"
+            if not (meta_file.is_file() and tr_file.is_file() and tr_file.stat().st_size > 0):
+                continue
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                if meta.get("bvid") != bvid or int(meta.get("part") or 1) != part_num:
+                    continue
+            except (OSError, ValueError, TypeError):
+                continue
+            candidates.append(entry)
         if not candidates:
             return None
         candidates.sort(key=lambda p: (p / "transcript.txt").stat().st_mtime, reverse=True)
         return candidates[0]
 
     def _clone_reusable_inputs(self, src_dir: Path, dst_dir: Path) -> None:
-        """Copy read-only fetched inputs so concurrent tasks on the same video never collide."""
+        """Copy read-only fetched inputs so concurrent tasks and reruns never collide or overwrite."""
         dst_dir.mkdir(parents=True, exist_ok=True)
         for name in ("metadata.json", "context.json", "transcript.txt", "ocr_notes.txt", "ocr_bottom_full.txt"):
             src = src_dir / name
@@ -208,15 +252,25 @@ class TaskWorkerPool:
                 shutil.copy2(raw_sub, dst_dir / raw_sub.name)
 
     def _build_task_dir(self, bvid: str, part: int, task_id: str = "") -> Path:
+        """Atomically allocate an exclusive task directory so tasks/reruns never overwrite each other."""
         date_prefix = datetime.now().strftime("%Y%m%d")
-        base_name = f"{date_prefix}_{bvid}" if part <= 1 else f"{date_prefix}_{bvid}_p{part}"
-        task_dir = self.settings.notes_dir / base_name
-        # If another concurrent active task is currently writing to this folder, isolate into a sibling dir
-        if task_id and self.store.has_active_task_in_dir(str(task_dir.resolve()), task_id):
-            suffix = task_id.split("_")[-1]
-            task_dir = self.settings.notes_dir / f"{base_name}_{suffix}"
-        task_dir.mkdir(parents=True, exist_ok=True)
-        return task_dir
+        part_num = max(1, int(part or 1))
+        base_name = f"{date_prefix}_{bvid}" if part_num <= 1 else f"{date_prefix}_{bvid}_p{part_num}"
+        suffix = task_id.split("_")[-1] if task_id else str(os.getpid())
+
+        with self._dir_alloc_lock:
+            primary = self.settings.notes_dir / base_name
+            if not primary.exists():
+                primary.mkdir(parents=True, exist_ok=False)
+                return primary
+
+            candidate = self.settings.notes_dir / f"{base_name}_{suffix}"
+            counter = 2
+            while candidate.exists():
+                candidate = self.settings.notes_dir / f"{base_name}_{suffix}_{counter}"
+                counter += 1
+            candidate.mkdir(parents=True, exist_ok=False)
+            return candidate
 
     def _execute_task(self, task: dict[str, Any]) -> None:
         from lib.asr import ASRNotImplementedError, get_asr_provider
@@ -235,12 +289,14 @@ class TaskWorkerPool:
         start_mono = time.monotonic()
 
         def _sync_progress(**kwargs: Any) -> None:
+            if self._is_canceled(task_id):
+                return
             kwargs.setdefault("elapsed_seconds", round(time.monotonic() - start_mono, 2))
-            self.store.update_task(task_id, **kwargs)
+            self.store.update_task(task_id, guard_not_canceled=True, **kwargs)
 
         try:
             prompt_name, prompt_template = load_prompt_template(
-                task["prompt"], self.settings.prompts_dir
+                task["prompt"], self.settings.prompts_dir, allow_custom_path=False
             )
             canonical_url, parsed_bvid, parsed_part = normalize_source(task["source"])
         except (FileNotFoundError, FetchError) as exc:
@@ -257,7 +313,8 @@ class TaskWorkerPool:
         task_dir: Path | None = None
         reuse_requested = bool(task.get("reuse_transcript"))
 
-        # Check reusable task_dir (default reuse across same-day or previous-day runs)
+        # Check reusable transcript source (across same-day or previous-day runs),
+        # always cloning into an exclusive task_dir so historical summaries/insights are never overwritten.
         reusable_src: Path | None = None
         if reuse_requested and task.get("task_dir"):
             existing_dir = Path(task["task_dir"])
@@ -271,14 +328,18 @@ class TaskWorkerPool:
             reusable_src = self._find_reusable_dir(parsed_bvid, parsed_part or 1)
 
         if reusable_src is not None:
-            metadata = json.loads((reusable_src / "metadata.json").read_text(encoding="utf-8"))
-            if self.store.has_active_task_in_dir(str(reusable_src.resolve()), task_id):
-                task_dir = self._build_task_dir(
-                    metadata["bvid"], int(metadata.get("part") or 1), task_id=task_id
-                )
-                self._clone_reusable_inputs(reusable_src, task_dir)
-            else:
-                task_dir = reusable_src
+            try:
+                loaded_meta = json.loads((reusable_src / "metadata.json").read_text(encoding="utf-8"))
+                if isinstance(loaded_meta, dict) and loaded_meta.get("bvid"):
+                    metadata = loaded_meta
+                    task_dir = self._build_task_dir(
+                        metadata["bvid"], int(metadata.get("part") or 1), task_id=task_id
+                    )
+                    self._clone_reusable_inputs(reusable_src, task_dir)
+            except (OSError, ValueError, TypeError) as exc:
+                logger.warning("task=%s reusable dir %s unreadable, refetching: %s", task_id, reusable_src, exc)
+                metadata = None
+                task_dir = None
 
         # On-demand Bilibili cookie refresh (at most once per 24h when user runs a task)
         if not self.settings.cookies_file:
@@ -347,12 +408,16 @@ class TaskWorkerPool:
 
         # Tracker synced to both per-task events_<task_id>.jsonl and SQLite (enum-level progress only)
         store = self.store
+        pool_self = self
 
         class SyncedTracker(TaskTracker):
             def set_stage(self, stage: str, status: str, detail: str = "", data: Any = None, print_line: Optional[str] = None) -> None:
                 super().set_stage(stage, status, detail=detail, data=data, print_line=None)
+                if pool_self._is_canceled(task_id):
+                    return
                 store.update_task(
                     task_id,
+                    guard_not_canceled=True,
                     status=status,
                     current_stage=stage,
                     progress_detail=STAGE_PROGRESS_LABELS.get(status, status),
@@ -361,14 +426,29 @@ class TaskWorkerPool:
 
             def emit(self, stage: str, event_type: str, detail: str = "", data: Any = None, print_line: Optional[str] = None, update_state: bool = True) -> None:
                 super().emit(stage, event_type, detail=detail, data=data, print_line=None, update_state=update_state)
+                if pool_self._is_canceled(task_id):
+                    return
                 store.update_task(
                     task_id,
+                    guard_not_canceled=True,
                     elapsed_seconds=round(time.monotonic() - start_mono, 2),
                 )
 
             def set_pid(self, pid: Optional[int]) -> None:
                 super().set_pid(pid)
-                store.update_task(task_id, pid=pid)
+                should_kill = False
+                with pool_self._cancel_lock:
+                    if pid is None:
+                        pool_self._active_pids.pop(task_id, None)
+                    else:
+                        if task_id in pool_self._canceled_ids or pool_self._stop_event.is_set():
+                            should_kill = True
+                        else:
+                            pool_self._active_pids[task_id] = int(pid)
+                if should_kill and pid is not None:
+                    pool_self._terminate_pgid_with_escalation(int(pid), grace_seconds=2.0)
+                    return
+                store.update_task(task_id, guard_not_canceled=True, pid=pid)
 
         tracker = SyncedTracker(
             task_dir=task_dir,
@@ -730,6 +810,9 @@ class TaskWorkerPool:
         output_filename = f"summary_{prompt_name}.md"
         wants_insight = "{{INSIGHT_FILE}}" in prompt_template
         insight_filename = "insight.json" if wants_insight else None
+        if insight_filename:
+            # Never allow stale insight.json to bleed into this run
+            (task_dir / insight_filename).unlink(missing_ok=True)
         rendered_prompt = render_prompt(
             template=prompt_template,
             metadata=metadata,

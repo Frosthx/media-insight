@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -12,7 +13,12 @@ from typing import Any, Optional
 from urllib.parse import parse_qs, urlparse
 
 BVID_RE = re.compile(r"(BV[0-9A-Za-z]{10})")
-URL_IN_TEXT_RE = re.compile(r"(https?://[^\s<>\"'\]）】]+)")
+URL_IN_TEXT_RE = re.compile(r"(https?://[^\s<>\"'\]）】），。；！？]+)")
+ALLOWED_BILIBILI_DOMAINS = ("bilibili.com", "b23.tv", "bili2233.cn", "acg.tv")
+SCHEMELESS_BILI_RE = re.compile(
+    r"(?:^|\s)((?:www\.|m\.)?(?:bilibili\.com|b23\.tv|bili2233\.cn|acg\.tv)/[^\s<>\"'\]）】），。；！？]+)",
+    re.IGNORECASE,
+)
 
 SUBTITLE_EXTS = {".srt", ".vtt", ".ass", ".ssa", ".json3", ".json", ".bcc"}
 
@@ -21,8 +27,22 @@ class FetchError(RuntimeError):
     """Raised when yt-dlp fails to fetch metadata or subtitles."""
 
 
+def _is_allowed_bilibili_host(hostname: Optional[str]) -> bool:
+    if not hostname:
+        return False
+    host = hostname.strip().lower().rstrip(".")
+    return any(host == d or host.endswith(f".{d}") for d in ALLOWED_BILIBILI_DOMAINS)
+
+
 def ensure_yt_dlp() -> str:
-    """Verify yt-dlp is installed on PATH."""
+    """Verify yt-dlp is installed on PATH (including Homebrew defaults under launchd)."""
+    current_path = os.environ.get("PATH", "")
+    parts = [p for p in current_path.split(os.pathsep) if p]
+    for extra in ("/opt/homebrew/bin", "/usr/local/bin"):
+        if extra not in parts and Path(extra).is_dir():
+            parts.insert(0, extra)
+    os.environ["PATH"] = os.pathsep.join(parts)
+
     binary = shutil.which("yt-dlp")
     if not binary:
         raise FetchError(
@@ -55,19 +75,24 @@ def normalize_source(source: str) -> tuple[str, Optional[str], Optional[int]]:
     if re.fullmatch(r"BV[0-9A-Za-z]{10}", raw):
         return f"https://www.bilibili.com/video/{raw}", raw, None
 
-    # URL without scheme or share text containing a bare BV ID
+    # URL without scheme or share text containing a bare BV ID / Bilibili host
     if not raw.startswith(("http://", "https://")):
-        bv_match = BVID_RE.search(raw)
-        if bv_match:
-            if "bilibili.com" in raw:
-                raw = "https://" + raw.lstrip("/")
-            else:
+        schemeless_match = SCHEMELESS_BILI_RE.search(raw)
+        if schemeless_match:
+            raw = "https://" + schemeless_match.group(1).lstrip("/").rstrip(".,;!?，。；！？）)】]")
+        else:
+            bv_match = BVID_RE.search(raw)
+            if bv_match:
                 bvid = bv_match.group(1)
                 return f"https://www.bilibili.com/video/{bvid}", bvid, None
-        else:
             raise FetchError(f"无法识别的 B 站链接或 BV 号: {source}")
 
     parsed = urlparse(raw)
+    if parsed.scheme not in {"http", "https"} or not _is_allowed_bilibili_host(parsed.hostname):
+        raise FetchError(
+            f"仅支持 B 站官方域名（bilibili.com / b23.tv / bili2233.cn / acg.tv），已拒绝不安全或不支持的链接: {parsed.hostname or raw}"
+        )
+
     query = parse_qs(parsed.query)
     part: Optional[int] = None
     if "p" in query and query["p"]:
@@ -181,9 +206,13 @@ def fetch_metadata(
         "--no-playlist",
         "--no-warnings",
         *_build_cookie_args(cookies, cookies_from_browser),
+        "--",
         url,
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+    except subprocess.TimeoutExpired as exc:
+        raise FetchError("yt-dlp 获取视频元数据超时 (>90s)。") from exc
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout).strip()
         raise FetchError(f"yt-dlp 获取视频元数据失败:\n{err}")
@@ -300,9 +329,13 @@ def download_subtitles(
         "--output",
         output_template,
         *_build_cookie_args(cookies, cookies_from_browser),
+        "--",
         url,
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+    except subprocess.TimeoutExpired as exc:
+        raise FetchError("yt-dlp 下载字幕超时 (>90s)。") from exc
 
     downloaded = list(task_dir.glob("raw_sub.*"))
     preferred = [item.strip() for item in sub_langs.split(",") if item.strip()]

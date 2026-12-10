@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import threading
 import time
 import urllib.error
@@ -83,13 +84,32 @@ def _write_private_file(path: Path, content: str) -> None:
         os.chmod(path.parent, 0o700)
     except OSError:
         pass
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(content, encoding="utf-8")
+    tmp_path: Optional[Path] = None
     try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    tmp.replace(path)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            try:
+                os.fchmod(fh.fileno(), 0o600)
+            except OSError:
+                pass
+            fh.write(content)
+            fh.flush()
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _sanitize_cookie_token(value: str) -> str:
+    return value.replace("\t", "").replace("\r", "").replace("\n", "")
 
 
 def _save_netscape_cookies(cookies: dict[str, str], path: Path, expires_days: int = 180) -> None:
@@ -102,7 +122,11 @@ def _save_netscape_cookies(cookies: dict[str, str], path: Path, expires_days: in
     for name, value in sorted(cookies.items()):
         if not name or value is None:
             continue
-        lines.append(f".bilibili.com\tTRUE\t/\tTRUE\t{expires_ts}\t{name}\t{value}")
+        clean_name = _sanitize_cookie_token(str(name))
+        clean_val = _sanitize_cookie_token(str(value))
+        if not clean_name:
+            continue
+        lines.append(f".bilibili.com\tTRUE\t/\tTRUE\t{expires_ts}\t{clean_name}\t{clean_val}")
     _write_private_file(path, "\n".join(lines) + "\n")
 
 
@@ -466,12 +490,28 @@ def _fetch_refresh_csrf(
     return m.group(1).strip()
 
 
+_ON_DEMAND_REFRESH_LOCK = threading.RLock()
+
+
 def refresh_bilibili_cookies_if_needed(
     credentials_dir: Path,
     force: bool = False,
     timeout: float = 10.0,
 ) -> dict[str, Any]:
     """Check managed QR cookie and perform official 4-step refresh when required."""
+    with _ON_DEMAND_REFRESH_LOCK:
+        return _refresh_bilibili_cookies_locked(
+            credentials_dir=credentials_dir,
+            force=force,
+            timeout=timeout,
+        )
+
+
+def _refresh_bilibili_cookies_locked(
+    credentials_dir: Path,
+    force: bool = False,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
     cookie_path = get_cookie_file_path(credentials_dir)
     meta_path = get_auth_meta_path(credentials_dir)
     now_str = datetime.now().isoformat(timespec="seconds")
@@ -546,12 +586,16 @@ def refresh_bilibili_cookies_if_needed(
         )
 
     new_refresh_token = str((payload.get("data") or {}).get("refresh_token") or "").strip()
-    updated_cookies = dict(cookies)
+    fresh_cookies: dict[str, str] = {}
     for c in jar:
-        updated_cookies[c.name] = c.value
+        if c.name and c.value is not None:
+            fresh_cookies[c.name] = c.value
 
-    if not updated_cookies.get("SESSDATA") or not updated_cookies.get("bili_jct"):
-        raise RuntimeError("cookie/refresh 成功但响应未返回新 SESSDATA / bili_jct")
+    if not fresh_cookies.get("SESSDATA") or not fresh_cookies.get("bili_jct"):
+        raise RuntimeError("cookie/refresh 成功但响应未返回新 SESSDATA / bili_jct，已保留旧凭证避免会话失效")
+
+    updated_cookies = dict(cookies)
+    updated_cookies.update(fresh_cookies)
 
     _save_netscape_cookies(updated_cookies, cookie_path)
     meta["refresh_token"] = new_refresh_token or old_refresh_token
@@ -590,9 +634,6 @@ def refresh_bilibili_cookies_if_needed(
         "updated_at": now_str,
         "last_checked_at": now_str,
     }
-
-
-_ON_DEMAND_REFRESH_LOCK = threading.Lock()
 
 
 def ensure_fresh_bilibili_cookies(

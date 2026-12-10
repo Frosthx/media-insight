@@ -19,24 +19,32 @@ def list_builtin_prompts(prompts_dir: Path) -> list[str]:
     return sorted(p.stem for p in prompts_dir.glob("*.md") if p.is_file())
 
 
-def load_prompt_template(prompt_arg: str, prompts_dir: Path) -> tuple[str, str]:
-    """Load a built-in prompt template by name or a custom file by path.
+def load_prompt_template(
+    prompt_arg: str,
+    prompts_dir: Path,
+    allow_custom_path: bool = False,
+) -> tuple[str, str]:
+    """Load a built-in prompt template by name, or (for CLI) a custom file by path.
 
     Returns:
         (prompt_name, template_text)
     """
-    candidate_path = Path(prompt_arg).expanduser()
-    if candidate_path.is_file():
-        stem = re.sub(r"[^0-9A-Za-z_-]", "_", candidate_path.stem) or "custom"
-        return stem, candidate_path.read_text(encoding="utf-8")
+    if allow_custom_path:
+        candidate_path = Path(prompt_arg).expanduser()
+        if candidate_path.is_file():
+            stem = re.sub(r"[^0-9A-Za-z_-]", "_", candidate_path.stem) or "custom"
+            return stem, candidate_path.read_text(encoding="utf-8")
 
-    builtin_path = prompts_dir / f"{prompt_arg}.md"
-    if builtin_path.is_file():
-        return prompt_arg, builtin_path.read_text(encoding="utf-8")
+    if re.fullmatch(r"[0-9A-Za-z_-]+", prompt_arg):
+        prompts_root = prompts_dir.resolve()
+        builtin_path = (prompts_root / f"{prompt_arg}.md").resolve()
+        if builtin_path.parent == prompts_root and builtin_path.is_file():
+            return prompt_arg, builtin_path.read_text(encoding="utf-8")
 
     available = ", ".join(list_builtin_prompts(prompts_dir)) or "(none)"
     raise FileNotFoundError(
-        f"未找到总结模板 '{prompt_arg}'。内置模板可选: {available}，或传入自定义 .md 文件路径。"
+        f"未找到总结模板 '{prompt_arg}'。内置模板可选: {available}"
+        + ("，或传入自定义 .md 文件路径。" if allow_custom_path else "。")
     )
 
 

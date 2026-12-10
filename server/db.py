@@ -256,7 +256,92 @@ class TaskStore:
                 ).fetchone()
         return self._row_to_dict(row)
 
-    def update_task(self, task_id: str, **fields: Any) -> Optional[dict[str, Any]]:
+    def create_or_get_active_task(
+        self,
+        source: str,
+        canonical_url: str,
+        bvid: Optional[str],
+        part: int,
+        cli: str,
+        model: Optional[str],
+        prompt: str,
+        reuse_transcript: bool = False,
+        enable_ocr: bool = False,
+        task_dir: Optional[str] = None,
+        title: Optional[str] = None,
+        author: Optional[str] = None,
+        duration_str: Optional[str] = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Atomically return an active duplicate task or create a new QUEUED task."""
+        placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
+        model_norm = (model or "").strip()
+        task_id = generate_task_id()
+        now = now_iso()
+        with self._lock, self._connect() as conn:
+            if bvid:
+                existing = conn.execute(
+                    f"""
+                    SELECT * FROM tasks
+                    WHERE bvid = ? AND part = ? AND prompt = ?
+                      AND (? IS NULL OR cli = ?)
+                      AND COALESCE(model, '') = ?
+                      AND status IN ({placeholders})
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (bvid, part, prompt, cli, cli, model_norm, *ACTIVE_STATUSES),
+                ).fetchone()
+            else:
+                existing = conn.execute(
+                    f"""
+                    SELECT * FROM tasks
+                    WHERE canonical_url = ? AND prompt = ?
+                      AND (? IS NULL OR cli = ?)
+                      AND COALESCE(model, '') = ?
+                      AND status IN ({placeholders})
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (canonical_url, prompt, cli, cli, model_norm, *ACTIVE_STATUSES),
+                ).fetchone()
+            if existing is not None:
+                return self._row_to_dict(existing), True  # type: ignore[return-value]
+
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    task_id, source, canonical_url, bvid, part, title, author, duration_str,
+                    cli, model, prompt, status, current_stage, progress_detail,
+                    task_dir, created_at, updated_at, reuse_transcript, enable_ocr
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 'queued', '等待执行', ?, ?, ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    source,
+                    canonical_url,
+                    bvid,
+                    part,
+                    title,
+                    author,
+                    duration_str,
+                    cli,
+                    model,
+                    prompt,
+                    task_dir,
+                    now,
+                    now,
+                    1 if reuse_transcript else 0,
+                    1 if enable_ocr else 0,
+                ),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        assert row is not None
+        return self._row_to_dict(row), False  # type: ignore[return-value]
+
+    def update_task(
+        self,
+        task_id: str,
+        guard_not_canceled: bool = False,
+        **fields: Any,
+    ) -> Optional[dict[str, Any]]:
         if not fields:
             return self.get_task(task_id)
         allowed = {
@@ -297,11 +382,37 @@ class TaskStore:
 
         assignments = ", ".join(f"{k} = ?" for k in filtered.keys())
         values = list(filtered.values()) + [task_id]
+        where_clause = "WHERE task_id = ? AND status != 'CANCELED'" if guard_not_canceled else "WHERE task_id = ?"
 
         with self._lock, self._connect() as conn:
-            conn.execute(f"UPDATE tasks SET {assignments} WHERE task_id = ?", values)
+            conn.execute(f"UPDATE tasks SET {assignments} {where_clause}", values)
             row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
         return self._row_to_dict(row)
+
+    def cancel_queued_task(self, task_id: str) -> tuple[Optional[dict[str, Any]], bool]:
+        """Atomically cancel a task only if it is still QUEUED.
+
+        Returns ``(task_row, canceled_from_queue)``.
+        """
+        now = now_iso()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'CANCELED',
+                    current_stage = 'canceled',
+                    progress_detail = '用户已取消任务',
+                    error_code = 'USER_CANCELED',
+                    error_message = '用户取消了排队中的任务',
+                    pid = NULL,
+                    finished_at = ?,
+                    updated_at = ?
+                WHERE task_id = ? AND status = 'QUEUED'
+                """,
+                (now, now, task_id),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        return self._row_to_dict(row), cur.rowcount > 0
 
     def claim_next_queued_task(self) -> Optional[dict[str, Any]]:
         now = now_iso()
@@ -377,6 +488,14 @@ class TaskStore:
             ).fetchone()
             return int(row[0]) if row else 0
 
+    def count_tasks_with_summary_path(self, summary_path: str, exclude_task_id: str) -> int:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE summary_path = ? AND task_id != ?",
+                (summary_path, exclude_task_id),
+            ).fetchone()
+            return int(row[0]) if row else 0
+
     def has_active_task_in_dir(self, task_dir: str, exclude_task_id: str) -> bool:
         placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
         with self._lock, self._connect() as conn:
@@ -392,33 +511,29 @@ class TaskStore:
             return cur.rowcount > 0
 
     def recover_interrupted_tasks(self) -> int:
-        """Mark stale in-progress tasks from before a server restart as FAILED."""
+        """Mark all in-progress tasks from before a server restart as FAILED.
+
+        On startup, no worker thread from a prior server process can still supervise
+        in-flight tasks, so every row in RUNNING_STATUSES must be recovered unconditionally.
+        """
         placeholders = ",".join("?" for _ in RUNNING_STATUSES)
-        recovered = 0
         now = now_iso()
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                f"SELECT task_id, pid FROM tasks WHERE status IN ({placeholders})",
-                RUNNING_STATUSES,
-            ).fetchall()
-            for row in rows:
-                if not _pid_is_alive(row["pid"]):
-                    conn.execute(
-                        """
-                        UPDATE tasks
-                        SET status = 'FAILED',
-                            pid = NULL,
-                            error_code = 'SERVER_RESTARTED',
-                            error_message = '服务重启导致该任务中断，可直接点击重跑。',
-                            progress_detail = '服务重启中断',
-                            finished_at = ?,
-                            updated_at = ?
-                        WHERE task_id = ?
-                        """,
-                        (now, now, row["task_id"]),
-                    )
-                    recovered += 1
-        return recovered
+            cur = conn.execute(
+                f"""
+                UPDATE tasks
+                SET status = 'FAILED',
+                    pid = NULL,
+                    error_code = 'SERVER_RESTARTED',
+                    error_message = '服务重启导致该任务中断，可直接点击重跑。',
+                    progress_detail = '服务重启中断',
+                    finished_at = ?,
+                    updated_at = ?
+                WHERE status IN ({placeholders})
+                """,
+                (now, now, *RUNNING_STATUSES),
+            )
+            return int(cur.rowcount or 0)
 
     def import_existing_notes(self, notes_dir: Path) -> int:
         """Scan notes_dir/* and register existing summary_*.md files into SQLite."""

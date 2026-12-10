@@ -134,22 +134,31 @@ def download_audio_for_asr(
             base_cmd.extend(["--cookies", str(Path(cookies).expanduser())])
         elif cookies_from_browser and cookies_from_browser.lower() not in {"none", "off", "false"}:
             base_cmd.extend(["--cookies-from-browser", cookies_from_browser])
-        base_cmd.append(url)
+        base_cmd.extend(["--", url])
 
         last_err = ""
         for attempt in range(2):
             for stale in staging_dir.glob("audio.*"):
                 stale.unlink(missing_ok=True)
-            proc = subprocess.run(base_cmd, capture_output=True, text=True)
+            try:
+                proc = subprocess.run(base_cmd, capture_output=True, text=True, timeout=600)
+            except subprocess.TimeoutExpired:
+                last_err = "yt-dlp 下载音频超时 (>600s)"
+                if attempt == 0:
+                    continue
+                break
             candidates = [
                 p
                 for p in staging_dir.glob("audio.*")
-                if p.is_file() and p.suffix.lower() in AUDIO_EXTS and p.stat().st_size > 0
+                if p.is_file()
+                and p.suffix.lower() in AUDIO_EXTS
+                and not p.name.endswith(".part")
+                and p.stat().st_size > 0
             ]
-            if candidates:
+            if proc.returncode == 0 and candidates:
                 candidates.sort(key=lambda p: p.stat().st_size, reverse=True)
                 return candidates[0]
-            last_err = (proc.stderr or proc.stdout).strip()
+            last_err = (proc.stderr or proc.stdout).strip() or f"exit={proc.returncode}"
             if attempt == 0 and ("timed out" in last_err.lower() or "mcdn" in last_err.lower()):
                 continue
             break

@@ -205,7 +205,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        prompt_name, prompt_template = load_prompt_template(args.prompt, PROMPTS_DIR)
+        prompt_name, prompt_template = load_prompt_template(
+            args.prompt, PROMPTS_DIR, allow_custom_path=True
+        )
     except FileNotFoundError as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 1

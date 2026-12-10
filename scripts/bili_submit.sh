@@ -76,7 +76,11 @@ PY
 
 echo "${RESPONSE}"
 if [[ "${NOTIFY}" -eq 1 ]] && command -v osascript >/dev/null 2>&1; then
-  osascript -e "display notification \"${RESPONSE//\"/\\\"}\" with title \"B站视频总结助手\"" >/dev/null 2>&1 || true
+  osascript \
+    -e 'on run argv' \
+    -e 'display notification (item 1 of argv) with title "B站视频总结助手"' \
+    -e 'end run' \
+    -- "${RESPONSE}" >/dev/null 2>&1 || true
 fi
 if [[ "${OPEN_UI}" -eq 1 ]] && command -v open >/dev/null 2>&1; then
   open "${SERVER_URL}"

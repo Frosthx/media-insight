@@ -70,37 +70,41 @@ class MlxWhisperASRProvider(BaseASRProvider):
         progress_cb: Optional[Callable[[str], None]] = None,
         cache_dir: Optional[Path] = None,
     ) -> tuple[Path, dict[str, Any]]:
+        from core.media_cache import hold_media_lease, media_cache_key
         from core.transcribers.mlx_asr import (
             MlxWhisperTranscriber,
             build_asr_initial_prompt,
             download_audio_for_asr,
         )
 
-        if progress_cb:
-            progress_cb("无平台字幕，正在获取音频流进行本地 ASR...")
-        audio_path, cache_hit = download_audio_for_asr(
-            url=url,
-            task_dir=task_dir,
-            cookies=cookies,
-            cookies_from_browser=cookies_from_browser,
-            cache_dir=cache_dir,
-            bvid=metadata.get("bvid"),
-            part=int(metadata.get("part") or 1),
-        )
-        if progress_cb and cache_hit:
-            progress_cb("命中音频本地缓存，跳过重复下载，开始本地 ASR...")
-        transcriber = MlxWhisperTranscriber(model_repo=self.model_repo)
-        initial_prompt = build_asr_initial_prompt(metadata)
-        srt_path, stats = transcriber.transcribe_with_stats(
-            audio_path=audio_path,
-            output_dir=task_dir,
-            language="zh",
-            initial_prompt=initial_prompt,
-            duration_seconds=metadata.get("duration_seconds"),
-            progress_cb=progress_cb,
-        )
-        stats["audio_cache_hit"] = cache_hit
-        return srt_path, stats
+        part_num = int(metadata.get("part") or 1)
+        cache_key = media_cache_key(bvid=metadata.get("bvid"), part=part_num, fallback_url=url)
+        with hold_media_lease(cache_key):
+            if progress_cb:
+                progress_cb("无平台字幕，正在获取音频流进行本地 ASR...")
+            audio_path, cache_hit = download_audio_for_asr(
+                url=url,
+                task_dir=task_dir,
+                cookies=cookies,
+                cookies_from_browser=cookies_from_browser,
+                cache_dir=cache_dir,
+                bvid=metadata.get("bvid"),
+                part=part_num,
+            )
+            if progress_cb and cache_hit:
+                progress_cb("命中音频本地缓存，跳过重复下载，开始本地 ASR...")
+            transcriber = MlxWhisperTranscriber(model_repo=self.model_repo)
+            initial_prompt = build_asr_initial_prompt(metadata)
+            srt_path, stats = transcriber.transcribe_with_stats(
+                audio_path=audio_path,
+                output_dir=task_dir,
+                language="zh",
+                initial_prompt=initial_prompt,
+                duration_seconds=metadata.get("duration_seconds"),
+                progress_cb=progress_cb,
+            )
+            stats["audio_cache_hit"] = cache_hit
+            return srt_path, stats
 
 
 def get_asr_provider(provider_name: str = "mlx_whisper") -> BaseASRProvider:

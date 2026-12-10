@@ -11,6 +11,7 @@ Features:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -19,7 +20,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 logger = logging.getLogger("bili.media_cache")
 
@@ -27,7 +28,31 @@ SAFE_KEY_RE = re.compile(r"[^0-9A-Za-z_-]+")
 
 _GLOBAL_LOCKS_GUARD = threading.Lock()
 _INFLIGHT_LOCKS: dict[str, threading.Lock] = {}
-_ACTIVE_KEYS: set[str] = set()
+_ACTIVE_COUNTS: dict[str, int] = {}
+
+
+def _acquire_active_key(cache_key: str) -> None:
+    with _GLOBAL_LOCKS_GUARD:
+        _ACTIVE_COUNTS[cache_key] = _ACTIVE_COUNTS.get(cache_key, 0) + 1
+
+
+def _release_active_key(cache_key: str) -> None:
+    with _GLOBAL_LOCKS_GUARD:
+        remaining = _ACTIVE_COUNTS.get(cache_key, 0) - 1
+        if remaining <= 0:
+            _ACTIVE_COUNTS.pop(cache_key, None)
+        else:
+            _ACTIVE_COUNTS[cache_key] = remaining
+
+
+@contextlib.contextmanager
+def hold_media_lease(cache_key: str) -> Iterator[None]:
+    """Keep a reference-counted lease on ``cache_key`` so cleanup cannot delete it mid-use."""
+    _acquire_active_key(cache_key)
+    try:
+        yield
+    finally:
+        _release_active_key(cache_key)
 
 
 def _get_key_lock(lock_key: str) -> threading.Lock:
@@ -106,37 +131,31 @@ def get_or_download_media(
     lock_key = f"{entry_dir.resolve()}::{kind}"
     key_lock = _get_key_lock(lock_key)
 
-    with key_lock:
-        with _GLOBAL_LOCKS_GUARD:
-            _ACTIVE_KEYS.add(cache_key)
-        try:
-            existing = _find_cached_file(entry_dir, kind, valid_exts)
-            if existing is not None:
-                _touch(existing)
-                return existing, True
+    with hold_media_lease(cache_key), key_lock:
+        existing = _find_cached_file(entry_dir, kind, valid_exts)
+        if existing is not None:
+            _touch(existing)
+            return existing, True
 
-            entry_dir.mkdir(parents=True, exist_ok=True)
-            staging_dir = entry_dir / f".staging_{kind}_{os.getpid()}_{threading.get_ident()}"
-            shutil.rmtree(staging_dir, ignore_errors=True)
-            staging_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                downloaded = downloader(staging_dir)
-                if not downloaded.is_file() or downloaded.stat().st_size <= 0:
-                    raise RuntimeError(f"下载的 {kind} 文件为空或不存在: {downloaded}")
-                ext = downloaded.suffix.lower() or (".m4a" if kind == "audio" else ".mp4")
-                target = entry_dir / f"{kind}{ext}"
-                # Remove any stale files with different extension for the same kind
-                for old in entry_dir.glob(f"{kind}.*"):
-                    if old != target and old.is_file():
-                        old.unlink(missing_ok=True)
-                downloaded.replace(target)
-                _touch(target)
-                return target, False
-            finally:
-                shutil.rmtree(staging_dir, ignore_errors=True)
+        entry_dir.mkdir(parents=True, exist_ok=True)
+        staging_dir = entry_dir / f".staging_{kind}_{os.getpid()}_{threading.get_ident()}"
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            downloaded = downloader(staging_dir)
+            if not downloaded.is_file() or downloaded.stat().st_size <= 0:
+                raise RuntimeError(f"下载的 {kind} 文件为空或不存在: {downloaded}")
+            ext = downloaded.suffix.lower() or (".m4a" if kind == "audio" else ".mp4")
+            target = entry_dir / f"{kind}{ext}"
+            # Remove any stale files with different extension for the same kind
+            for old in entry_dir.glob(f"{kind}.*"):
+                if old != target and old.is_file():
+                    old.unlink(missing_ok=True)
+            downloaded.replace(target)
+            _touch(target)
+            return target, False
         finally:
-            with _GLOBAL_LOCKS_GUARD:
-                _ACTIVE_KEYS.discard(cache_key)
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 def _dir_size_and_latest_mtime(path: Path) -> tuple[int, float]:
@@ -183,7 +202,7 @@ def cleanup_expired_media(
         if not entry.is_dir():
             continue
         with _GLOBAL_LOCKS_GUARD:
-            is_active = entry.name in _ACTIVE_KEYS
+            is_active = _ACTIVE_COUNTS.get(entry.name, 0) > 0
         if is_active:
             skipped_active += 1
             remaining_dirs += 1
@@ -209,13 +228,18 @@ def cleanup_expired_media(
             continue
 
         if latest_mtime < cutoff:
-            try:
-                shutil.rmtree(entry)
-                removed_dirs += 1
-                freed_bytes += size_bytes
-            except OSError as exc:
-                logger.warning("failed to remove expired media dir %s: %s", entry, exc)
-                remaining_dirs += 1
+            with _GLOBAL_LOCKS_GUARD:
+                if _ACTIVE_COUNTS.get(entry.name, 0) > 0:
+                    skipped_active += 1
+                    remaining_dirs += 1
+                    continue
+                try:
+                    shutil.rmtree(entry)
+                    removed_dirs += 1
+                    freed_bytes += size_bytes
+                except OSError as exc:
+                    logger.warning("failed to remove expired media dir %s: %s", entry, exc)
+                    remaining_dirs += 1
         else:
             remaining_dirs += 1
 

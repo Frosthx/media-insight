@@ -75,7 +75,9 @@ chmod 700 "${DATA_DIR}/credentials"
 launchctl bootout "gui/${UID_NUM}/${LEGACY_LABEL}" >/dev/null 2>&1 || true
 rm -f "${PLIST_DIR}/${LEGACY_LABEL}.plist"
 
-cat > "${PLIST_PATH}" <<EOF
+(
+  umask 077
+  cat > "${PLIST_PATH}" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -141,6 +143,8 @@ cat > "${PLIST_PATH}" <<EOF
 </dict>
 </plist>
 EOF
+)
+chmod 600 "${PLIST_PATH}"
 
 launchctl bootout "gui/${UID_NUM}/${LABEL}" >/dev/null 2>&1 || true
 for _ in $(seq 1 15); do
@@ -150,7 +154,6 @@ for _ in $(seq 1 15); do
   sleep 0.3
 done
 launchctl bootstrap "gui/${UID_NUM}" "${PLIST_PATH}"
-launchctl kickstart -k "gui/${UID_NUM}/${LABEL}"
 
 echo "已安装并启动无头后台服务 (LaunchAgent): ${LABEL}"
 echo "服务地址: http://${HOST}:${PORT}"

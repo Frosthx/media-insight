@@ -115,11 +115,16 @@ def ensure_vision_ocr_binary() -> Path:
             raise RuntimeError("未找到 swiftc（需 macOS Command Line Tools）来编译 Vision OCR 引擎。")
 
         tmp_bin = bin_dir / f".vision-ocr.tmp.{os.getpid()}"
-        proc = subprocess.run(
-            [swiftc, "-O", str(SWIFT_SOURCE), "-o", str(tmp_bin)],
-            capture_output=True,
-            text=True,
-        )
+        try:
+            proc = subprocess.run(
+                [swiftc, "-O", str(SWIFT_SOURCE), "-o", str(tmp_bin)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired as exc:
+            tmp_bin.unlink(missing_ok=True)
+            raise RuntimeError("编译 Vision OCR 超时 (>120s)。") from exc
         if proc.returncode != 0:
             tmp_bin.unlink(missing_ok=True)
             raise RuntimeError(f"编译 Vision OCR 失败:\n{(proc.stderr or proc.stdout).strip()}")
@@ -173,22 +178,31 @@ def download_video_for_ocr(
             base_cmd.extend(["--cookies", str(Path(cookies).expanduser())])
         elif cookies_from_browser and cookies_from_browser.lower() not in {"none", "off", "false"}:
             base_cmd.extend(["--cookies-from-browser", cookies_from_browser])
-        base_cmd.append(url)
+        base_cmd.extend(["--", url])
 
         last_err = ""
         for attempt in range(2):
             for stale in staging_dir.glob("video.*"):
                 stale.unlink(missing_ok=True)
-            proc = subprocess.run(base_cmd, capture_output=True, text=True)
+            try:
+                proc = subprocess.run(base_cmd, capture_output=True, text=True, timeout=600)
+            except subprocess.TimeoutExpired:
+                last_err = "yt-dlp 下载低清视频流超时 (>600s)"
+                if attempt == 0:
+                    continue
+                break
             candidates = [
                 p
                 for p in staging_dir.glob("video.*")
-                if p.is_file() and p.suffix.lower() in VIDEO_EXTS and p.stat().st_size > 0
+                if p.is_file()
+                and p.suffix.lower() in VIDEO_EXTS
+                and not p.name.endswith(".part")
+                and p.stat().st_size > 0
             ]
-            if candidates:
+            if proc.returncode == 0 and candidates:
                 candidates.sort(key=lambda p: p.stat().st_size, reverse=True)
                 return candidates[0]
-            last_err = (proc.stderr or proc.stdout).strip()
+            last_err = (proc.stderr or proc.stdout).strip() or f"exit={proc.returncode}"
             if attempt == 0 and ("timed out" in last_err.lower() or "mcdn" in last_err.lower()):
                 continue
             break
@@ -378,43 +392,51 @@ def scan_video_ocr_raw(
     ffmpeg = ensure_ffmpeg()
     vision_bin = ensure_vision_ocr_binary()
 
-    if progress_cb:
-        progress_cb("正在获取低清视频流用于画面 OCR...")
-    video_path, cache_hit = download_video_for_ocr(
-        url=url,
-        task_dir=task_dir,
-        cookies=cookies,
-        cookies_from_browser=cookies_from_browser,
-        cache_dir=cache_dir,
-        bvid=bvid,
-        part=part,
-    )
+    from core.media_cache import hold_media_lease
 
+    key = media_cache_key(bvid=bvid, part=part, fallback_url=url)
     tmp_dir = Path(tempfile.mkdtemp(prefix="ocr_frames_", dir=str(task_dir)))
     try:
-        if progress_cb:
-            hit_tag = "（命中本地缓存）" if cache_hit else ""
-            progress_cb(f"正在按每 {interval_sec:.1f}s 抽取关键帧{hit_tag}...")
-        fps_expr = f"1/{interval_sec}"
-        ff_proc = subprocess.run(
-            [
-                ffmpeg,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-i",
-                str(video_path),
-                "-vf",
-                f"fps={fps_expr},scale=960:-2",
-                "-q:v",
-                "4",
-                str(tmp_dir / "frame_%06d.jpg"),
-            ],
-            capture_output=True,
-            text=True,
-        )
-        if ff_proc.returncode != 0:
-            raise RuntimeError(f"ffmpeg 抽帧失败:\n{(ff_proc.stderr or ff_proc.stdout).strip()}")
+        with hold_media_lease(key):
+            if progress_cb:
+                progress_cb("正在获取低清视频流用于画面 OCR...")
+            video_path, cache_hit = download_video_for_ocr(
+                url=url,
+                task_dir=task_dir,
+                cookies=cookies,
+                cookies_from_browser=cookies_from_browser,
+                cache_dir=cache_dir,
+                bvid=bvid,
+                part=part,
+            )
+
+            if progress_cb:
+                hit_tag = "（命中本地缓存）" if cache_hit else ""
+                progress_cb(f"正在按每 {interval_sec:.1f}s 抽取关键帧{hit_tag}...")
+            fps_expr = f"1/{interval_sec}"
+            try:
+                ff_proc = subprocess.run(
+                    [
+                        ffmpeg,
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        str(video_path),
+                        "-vf",
+                        f"fps={fps_expr},scale=960:-2",
+                        "-q:v",
+                        "4",
+                        str(tmp_dir / "frame_%06d.jpg"),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError("ffmpeg 抽帧超时 (>300s)。") from exc
+            if ff_proc.returncode != 0:
+                raise RuntimeError(f"ffmpeg 抽帧失败:\n{(ff_proc.stderr or ff_proc.stdout).strip()}")
 
         frame_files = sorted(tmp_dir.glob("frame_*.jpg"))
         if not frame_files:
@@ -423,11 +445,15 @@ def scan_video_ocr_raw(
         if progress_cb:
             progress_cb(f"正在通过 macOS Vision 识别 {len(frame_files)} 帧画面文字...")
         raw_json_path = tmp_dir / "ocr_raw.json"
-        ocr_proc = subprocess.run(
-            [str(vision_bin), str(tmp_dir), str(raw_json_path), str(diff_threshold)],
-            capture_output=True,
-            text=True,
-        )
+        try:
+            ocr_proc = subprocess.run(
+                [str(vision_bin), str(tmp_dir), str(raw_json_path), str(diff_threshold)],
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("macOS Vision OCR 执行超时 (>600s)。") from exc
         if ocr_proc.returncode != 0:
             raise RuntimeError(
                 f"macOS Vision OCR 执行失败:\n{(ocr_proc.stderr or ocr_proc.stdout).strip()}"
