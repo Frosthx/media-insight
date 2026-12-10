@@ -10,6 +10,7 @@ from .bilibili_auth import (
     poll_qr_login,
     refresh_bilibili_cookies_if_needed,
 )
+from .bilibili_collection import inspect_bilibili_source, is_collection_source
 from .bilibili_enricher import enrich_bilibili_context
 from .bilibili_fetcher import (
     FetchError,
@@ -31,6 +32,8 @@ __all__ = [
     "format_duration",
     "generate_qr_login",
     "get_bilibili_auth_status",
+    "inspect_bilibili_source",
+    "is_collection_source",
     "normalize_source",
     "poll_qr_login",
     "refresh_bilibili_cookies_if_needed",

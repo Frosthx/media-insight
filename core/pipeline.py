@@ -720,12 +720,28 @@ def run_media_pipeline(
             transcript_source=transcript_source or None,
         )
         tracker.mark_succeeded(result.output_file)
+        insight_progress_fields: dict[str, Any] = {}
+        if isinstance(insight_data, dict):
+            motivations = insight_data.get("motivations") or []
+            top_m = (
+                str(motivations[0].get("type") or "").strip()
+                if isinstance(motivations, list) and motivations and isinstance(motivations[0], dict)
+                else ""
+            )
+            insight_progress_fields = {
+                "value_score": insight_data.get("value_score"),
+                "content_style": str(insight_data.get("content_style") or "").strip() or None,
+                "watch_recommendation": str(insight_data.get("watch_recommendation") or "").strip() or None,
+                "top_motivation": top_m or None,
+                "value_verdict": str(insight_data.get("value_verdict") or "").strip() or None,
+            }
         _emit_progress(
             status="SUCCEEDED",
             current_stage="done",
             progress_detail="总结已完成",
             pid=None,
             summary_path=str(result.output_file.resolve()),
+            **insight_progress_fields,
         )
         return PipelineOutcome(
             status="SUCCEEDED",

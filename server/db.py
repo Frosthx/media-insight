@@ -79,6 +79,41 @@ def _parse_frontmatter(md_path: Path) -> dict[str, str]:
     return result
 
 
+def extract_insight_columns(insight: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """Extract queryable summary columns from a normalized insight dict."""
+    if not isinstance(insight, dict):
+        return {}
+    raw_score = insight.get("value_score")
+    score: Optional[int] = None
+    if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+        score = max(1, min(10, int(round(raw_score))))
+    style = str(insight.get("content_style") or "").strip() or None
+    watch_rec = str(insight.get("watch_recommendation") or "").strip() or None
+    verdict = str(insight.get("value_verdict") or "").strip() or None
+    motivations = insight.get("motivations") or []
+    top_m = ""
+    if isinstance(motivations, list) and motivations and isinstance(motivations[0], dict):
+        top_m = str(motivations[0].get("type") or "").strip()
+    return {
+        "value_score": score,
+        "content_style": style,
+        "watch_recommendation": watch_rec,
+        "top_motivation": top_m or None,
+        "value_verdict": verdict,
+    }
+
+
+def _read_insight_columns(task_dir: Path) -> dict[str, Any]:
+    ins_path = task_dir / "insight.json"
+    if not ins_path.is_file():
+        return {}
+    try:
+        data = json.loads(ins_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return extract_insight_columns(data)
+
+
 class TaskStore:
     """Thread-safe SQLite store backing async task queueing and full history lookup."""
 
@@ -136,7 +171,12 @@ class TaskStore:
                     reuse_transcript INTEGER NOT NULL DEFAULT 0,
                     enable_ocr INTEGER NOT NULL DEFAULT 0,
                     transcript_source TEXT,
-                    archived INTEGER NOT NULL DEFAULT 0
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    value_score INTEGER,
+                    content_style TEXT,
+                    watch_recommendation TEXT,
+                    top_motivation TEXT,
+                    value_verdict TEXT
                 )
                 """
             )
@@ -147,11 +187,24 @@ class TaskStore:
                 conn.execute("ALTER TABLE tasks ADD COLUMN enable_ocr INTEGER NOT NULL DEFAULT 0")
             if "transcript_source" not in cols:
                 conn.execute("ALTER TABLE tasks ADD COLUMN transcript_source TEXT")
+            if "value_score" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN value_score INTEGER")
+            if "content_style" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN content_style TEXT")
+            if "watch_recommendation" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN watch_recommendation TEXT")
+            if "top_motivation" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN top_motivation TEXT")
+            if "value_verdict" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN value_verdict TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_bvid ON tasks(bvid)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_summary_path ON tasks(summary_path)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_archived ON tasks(archived)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_content_style ON tasks(content_style)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_value_score ON tasks(value_score)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_author ON tasks(author)")
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row | None) -> Optional[dict[str, Any]]:
@@ -161,6 +214,16 @@ class TaskStore:
         d["reuse_transcript"] = bool(d.get("reuse_transcript"))
         d["enable_ocr"] = bool(d.get("enable_ocr", 0))
         d["archived"] = bool(d.get("archived", 0))
+        if d.get("status") == "SUCCEEDED" and any(
+            d.get(k) not in (None, "")
+            for k in ("value_score", "content_style", "watch_recommendation", "top_motivation")
+        ):
+            d["insight_summary"] = {
+                "value_score": d.get("value_score"),
+                "content_style": d.get("content_style") or "",
+                "watch_recommendation": d.get("watch_recommendation") or "",
+                "top_motivation": d.get("top_motivation") or "",
+            }
         return d
 
     def create_task(
@@ -370,6 +433,11 @@ class TaskStore:
             "enable_ocr",
             "transcript_source",
             "archived",
+            "value_score",
+            "content_style",
+            "watch_recommendation",
+            "top_motivation",
+            "value_verdict",
         }
         filtered = {k: v for k, v in fields.items() if k in allowed}
         filtered.setdefault("updated_at", now_iso())
@@ -442,6 +510,10 @@ class TaskStore:
         self,
         query: str = "",
         status: str = "",
+        style: str = "",
+        author: str = "",
+        min_score: Optional[int] = None,
+        sort: str = "newest",
         limit: int = 100,
         offset: int = 0,
     ) -> tuple[int, list[dict[str, Any]]]:
@@ -451,8 +523,11 @@ class TaskStore:
         q = query.strip()
         if q:
             like = f"%{q}%"
-            clauses.append("(title LIKE ? OR author LIKE ? OR bvid LIKE ? OR source LIKE ?)")
-            params.extend([like, like, like, like])
+            clauses.append(
+                "(title LIKE ? OR author LIKE ? OR bvid LIKE ? OR source LIKE ? "
+                "OR content_style LIKE ? OR value_verdict LIKE ?)"
+            )
+            params.extend([like, like, like, like, like, like])
 
         st = status.strip().upper()
         if st == "ARCHIVED":
@@ -467,18 +542,191 @@ class TaskStore:
                 clauses.append("status = ?")
                 params.append(st)
 
+        style_clean = style.strip()
+        if style_clean:
+            clauses.append("content_style = ?")
+            params.append(style_clean)
+
+        author_clean = author.strip()
+        if author_clean:
+            clauses.append("author = ?")
+            params.append(author_clean)
+
+        if min_score is not None:
+            clauses.append("value_score >= ?")
+            params.append(int(min_score))
+
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sort_key = (sort or "newest").strip().lower()
+        if sort_key == "score_desc":
+            order_by = "(value_score IS NULL) ASC, value_score DESC, created_at DESC"
+        elif sort_key == "oldest":
+            order_by = "created_at ASC"
+        else:
+            order_by = "created_at DESC"
 
         with self._lock, self._connect() as conn:
             total = int(
                 conn.execute(f"SELECT COUNT(*) FROM tasks {where}", params).fetchone()[0]
             )
             rows = conn.execute(
-                f"SELECT * FROM tasks {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                f"SELECT * FROM tasks {where} ORDER BY {order_by} LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             ).fetchall()
 
         return total, [self._row_to_dict(r) for r in rows if r is not None]  # type: ignore[misc]
+
+    def get_facets(self, archived: bool = False) -> dict[str, Any]:
+        """Return distinct styles, authors, and summary counts for sidebar filtering."""
+        arch_val = 1 if archived else 0
+        with self._lock, self._connect() as conn:
+            total = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM tasks WHERE archived = ?",
+                    (arch_val,),
+                ).fetchone()[0]
+            )
+            scored_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM tasks WHERE archived = ? AND value_score IS NOT NULL",
+                    (arch_val,),
+                ).fetchone()[0]
+            )
+            style_rows = conn.execute(
+                """
+                SELECT content_style AS name, COUNT(*) AS cnt
+                FROM tasks
+                WHERE archived = ? AND content_style IS NOT NULL AND TRIM(content_style) != ''
+                GROUP BY content_style
+                ORDER BY cnt DESC, name ASC
+                """,
+                (arch_val,),
+            ).fetchall()
+            author_rows = conn.execute(
+                """
+                SELECT author AS name, COUNT(*) AS cnt
+                FROM tasks
+                WHERE archived = ? AND author IS NOT NULL AND TRIM(author) != ''
+                GROUP BY author
+                ORDER BY cnt DESC, name ASC
+                LIMIT 40
+                """,
+                (arch_val,),
+            ).fetchall()
+        return {
+            "total": total,
+            "scored_count": scored_count,
+            "styles": [{"name": str(r["name"]), "count": int(r["cnt"])} for r in style_rows],
+            "authors": [{"name": str(r["name"]), "count": int(r["cnt"])} for r in author_rows],
+        }
+
+    def get_existing_status_map(
+        self, pairs: list[tuple[str, int]]
+    ) -> dict[tuple[str, int], dict[str, Any]]:
+        """Look up latest non-archived task status for a batch of (bvid, part) pairs."""
+        unique_bvids = sorted({b for b, _ in pairs if b})
+        if not unique_bvids:
+            return {}
+        target_set = {(b, max(1, int(p or 1))) for b, p in pairs if b}
+        placeholders = ",".join("?" for _ in unique_bvids)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT task_id, bvid, part, status, value_score, content_style, created_at
+                FROM tasks
+                WHERE archived = 0 AND bvid IN ({placeholders})
+                ORDER BY created_at DESC
+                """,
+                unique_bvids,
+            ).fetchall()
+
+        active_set = set(ACTIVE_STATUSES)
+        result: dict[tuple[str, int], dict[str, Any]] = {}
+        for row in rows:
+            key = (str(row["bvid"]), max(1, int(row["part"] or 1)))
+            if key not in target_set:
+                continue
+            status = str(row["status"])
+            info = {
+                "task_id": str(row["task_id"]),
+                "status": status,
+                "value_score": row["value_score"],
+                "content_style": row["content_style"] or "",
+            }
+            prev = result.get(key)
+            if prev is None:
+                result[key] = info
+            elif prev["status"] not in active_set and status in active_set:
+                result[key] = info
+            elif prev["status"] not in active_set and prev["status"] != "SUCCEEDED" and status == "SUCCEEDED":
+                result[key] = info
+        return result
+
+    def backfill_cached_fields(self, infer_source_fn: Any = None) -> int:
+        """Backfill insight_summary columns & transcript_source from disk once on startup."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT task_id, task_dir, transcript_source, value_score, content_style
+                FROM tasks
+                WHERE status = 'SUCCEEDED'
+                  AND task_dir IS NOT NULL
+                  AND (
+                    (value_score IS NULL AND content_style IS NULL)
+                    OR transcript_source IS NULL
+                    OR TRIM(transcript_source) = ''
+                  )
+                """
+            ).fetchall()
+
+        if not rows:
+            return 0
+
+        updates: list[tuple[Any, ...]] = []
+        for row in rows:
+            task_dir = Path(str(row["task_dir"]))
+            if not task_dir.is_dir():
+                continue
+            ins_cols = _read_insight_columns(task_dir) if (row["value_score"] is None and row["content_style"] is None) else {}
+            ts_src = str(row["transcript_source"] or "").strip()
+            if not ts_src and callable(infer_source_fn):
+                try:
+                    ts_src = str(infer_source_fn(task_dir, explicit=None) or "").strip()
+                except Exception:  # noqa: BLE001
+                    ts_src = ""
+            if not ins_cols and not ts_src:
+                continue
+            updates.append(
+                (
+                    ins_cols.get("value_score", row["value_score"]),
+                    ins_cols.get("content_style", row["content_style"]),
+                    ins_cols.get("watch_recommendation"),
+                    ins_cols.get("top_motivation"),
+                    ins_cols.get("value_verdict"),
+                    ts_src or None,
+                    str(row["task_id"]),
+                )
+            )
+
+        if not updates:
+            return 0
+
+        with self._lock, self._connect() as conn:
+            for vals in updates:
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET value_score = COALESCE(?, value_score),
+                        content_style = COALESCE(?, content_style),
+                        watch_recommendation = COALESCE(?, watch_recommendation),
+                        top_motivation = COALESCE(?, top_motivation),
+                        value_verdict = COALESCE(?, value_verdict),
+                        transcript_source = COALESCE(?, transcript_source)
+                    WHERE task_id = ?
+                    """,
+                    vals,
+                )
+        return len(updates)
 
     def count_tasks_in_dir(self, task_dir: str, exclude_task_id: str) -> int:
         with self._lock, self._connect() as conn:
@@ -636,6 +884,7 @@ class TaskStore:
                 transcript_source = fm.get("transcript_source") or str(
                     metadata.get("transcript_source") or ""
                 )
+                ins_cols = _read_insight_columns(folder)
 
                 pending_records.append(
                     {
@@ -655,6 +904,11 @@ class TaskStore:
                         "created_iso": created_iso,
                         "elapsed": elapsed,
                         "transcript_source": transcript_source or None,
+                        "value_score": ins_cols.get("value_score"),
+                        "content_style": ins_cols.get("content_style"),
+                        "watch_recommendation": ins_cols.get("watch_recommendation"),
+                        "top_motivation": ins_cols.get("top_motivation"),
+                        "value_verdict": ins_cols.get("value_verdict"),
                     }
                 )
                 existing_paths.add(md_str)
@@ -691,9 +945,10 @@ class TaskStore:
                         task_id, source, canonical_url, bvid, part, title, author, duration_str,
                         cli, model, prompt, status, current_stage, progress_detail,
                         task_dir, summary_path, created_at, started_at, updated_at, finished_at,
-                        elapsed_seconds, reuse_transcript, transcript_source
+                        elapsed_seconds, reuse_transcript, transcript_source,
+                        value_score, content_style, watch_recommendation, top_motivation, value_verdict
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SUCCEEDED', 'done', '已从本地笔记自动导入',
-                              ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                              ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
@@ -715,6 +970,11 @@ class TaskStore:
                         rec["created_iso"],
                         rec["elapsed"],
                         rec["transcript_source"],
+                        rec["value_score"],
+                        rec["content_style"],
+                        rec["watch_recommendation"],
+                        rec["top_motivation"],
+                        rec["value_verdict"],
                     ),
                 )
                 current_paths.add(rec["summary_path"])

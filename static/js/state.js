@@ -45,11 +45,17 @@ export const $ = (id) => document.getElementById(id);
 
 export const state = {
   tasks: [],
+  totalTasks: 0,
   selectedId: null,
   selectedResult: null,
   selectedEvents: [],
   statusFilter: "",
+  styleFilter: "",
+  authorFilter: "",
+  minScore: "",
+  sort: "newest",
   query: "",
+  facets: { styles: [], authors: [], total: 0, scored_count: 0 },
   config: { prompts: ["auto"], clis: ["pi"], default_cli: "pi", default_prompt: "auto" },
   pollTimer: null,
   pollFailures: 0,

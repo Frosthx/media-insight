@@ -30,6 +30,7 @@ from core.sources.bilibili_auth import (
     start_qr_background_watcher,
     stop_qr_background_watcher,
 )
+from core.sources.bilibili_collection import inspect_bilibili_source, is_collection_source
 from core.sources.bilibili_fetcher import FetchError, normalize_source
 from core.transcribers import TRANSCRIPT_SOURCE_LABELS, infer_transcript_source
 from core.writer import list_builtin_prompts
@@ -78,6 +79,26 @@ class RerunTaskRequest(BaseModel):
     enable_ocr: bool = False
 
 
+class InspectSourceRequest(BaseModel):
+    source: str = Field(..., min_length=1, description="B站视频、分P、合集、系列或收藏夹链接")
+
+
+class BatchTaskItem(BaseModel):
+    source: str = Field(..., min_length=1)
+    title: Optional[str] = None
+    author: Optional[str] = None
+    duration_str: Optional[str] = None
+
+
+class BatchCreateTasksRequest(BaseModel):
+    items: list[BatchTaskItem] = Field(..., min_length=1, max_length=50)
+    prompt: Optional[str] = Field(default=None, description="内置模板名称（默认 auto）")
+    cli: Optional[str] = Field(default=None, description="AI CLI（默认 pi）")
+    model: Optional[str] = Field(default=None, description="可选模型名")
+    reuse_transcript: bool = Field(default=True)
+    enable_ocr: bool = Field(default=False)
+
+
 def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     install_ipv4_preference()
     settings = custom_settings or load_settings()
@@ -112,12 +133,14 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     async def lifespan(_app: FastAPI):
         recovered = store.recover_interrupted_tasks()
         imported = _auto_sync_notes_if_changed()
+        backfilled = store.backfill_cached_fields(infer_source_fn=infer_transcript_source)
         logger.info(
-            "started on http://%s:%s (workers=%d, imported=%d, recovered=%d, notes=%s, media_ttl=%.1fd@%02d:00)",
+            "started on http://%s:%s (workers=%d, imported=%d, backfilled=%d, recovered=%d, notes=%s, media_ttl=%.1fd@%02d:00)",
             settings.host,
             settings.port,
             settings.max_workers,
             imported,
+            backfilled,
             recovered,
             settings.notes_dir,
             settings.media_ttl_days,
@@ -274,6 +297,12 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
                 status_code=400, detail=f"未找到内置模板: {prompt}，可选: {', '.join(builtin_prompts)}"
             )
 
+        if is_collection_source(req.source):
+            raise HTTPException(
+                status_code=400,
+                detail="该链接为 B 站合集/列表/收藏夹，请使用「选集」功能挑选要总结的视频。",
+            )
+
         try:
             canonical_url, bvid, part = normalize_source(req.source)
         except FetchError as exc:
@@ -302,52 +331,165 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             content={"deduplicated": False, "task": task},
         )
 
-    def _attach_insight_summary(task: dict[str, Any]) -> dict[str, Any]:
+    @app.post("/api/bilibili/inspect", dependencies=[Depends(require_auth)])
+    def inspect_bilibili(req: InspectSourceRequest) -> dict[str, Any]:
+        try:
+            result = inspect_bilibili_source(
+                req.source,
+                cookies_file=settings.effective_cookies_file,
+            )
+        except FetchError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"解析 B 站分 P / 合集失败: {exc}") from exc
+
+        pairs: list[tuple[str, int]] = []
+        for group in result.get("groups") or []:
+            for item in group.get("items") or []:
+                bvid = str(item.get("bvid") or "").strip()
+                if bvid:
+                    pairs.append((bvid, int(item.get("part") or 1)))
+        status_map = store.get_existing_status_map(pairs)
+        for group in result.get("groups") or []:
+            for item in group.get("items") or []:
+                key = (str(item.get("bvid") or "").strip(), int(item.get("part") or 1))
+                item["existing_task"] = status_map.get(key)
+        return result
+
+    @app.post(
+        "/api/tasks/batch",
+        status_code=status.HTTP_202_ACCEPTED,
+        dependencies=[Depends(require_auth)],
+    )
+    def create_tasks_batch(req: BatchCreateTasksRequest) -> dict[str, Any]:
+        cli = (req.cli or settings.default_cli).strip()
+        if cli not in SUPPORTED_CLIS:
+            raise HTTPException(
+                status_code=400, detail=f"不支持的 cli: {cli}，可选: {', '.join(SUPPORTED_CLIS)}"
+            )
+        prompt = (req.prompt or settings.default_prompt).strip()
+        builtin_prompts = list_builtin_prompts(settings.prompts_dir)
+        if prompt not in builtin_prompts:
+            raise HTTPException(
+                status_code=400, detail=f"未找到内置模板: {prompt}，可选: {', '.join(builtin_prompts)}"
+            )
+        model = _normalize_model(req.model)
+
+        created: list[dict[str, Any]] = []
+        deduplicated: list[dict[str, Any]] = []
+        failed: list[dict[str, str]] = []
+
+        for item in req.items:
+            raw_src = item.source.strip()
+            try:
+                canonical_url, bvid, part = normalize_source(raw_src)
+            except FetchError as exc:
+                failed.append({"source": raw_src, "error": str(exc)})
+                continue
+            task, is_dup = store.create_or_get_active_task(
+                source=raw_src,
+                canonical_url=canonical_url,
+                bvid=bvid,
+                part=part or 1,
+                cli=cli,
+                model=model,
+                prompt=prompt,
+                reuse_transcript=req.reuse_transcript,
+                enable_ocr=req.enable_ocr,
+                title=(item.title or "").strip() or None,
+                author=(item.author or "").strip() or None,
+                duration_str=(item.duration_str or "").strip() or None,
+            )
+            if is_dup:
+                deduplicated.append(task)
+            else:
+                created.append(task)
+
+        if created:
+            worker_pool.notify()
+
+        return {
+            "created": created,
+            "deduplicated": deduplicated,
+            "failed": failed,
+        }
+
+    def _attach_insight_summary(task: dict[str, Any], allow_disk_fallback: bool = False) -> dict[str, Any]:
         enriched = dict(task)
         task_dir_raw = task.get("task_dir")
         base_dir = Path(task_dir_raw) if task_dir_raw else None
 
-        # Resolve and backfill transcript_source (avoid leaking prior run's source onto active reruns)
-        explicit_src = task.get("transcript_source")
-        if task.get("status") in ACTIVE_STATUSES and not explicit_src:
-            src = ""
+        # Prefer persisted SQLite transcript_source; only touch disk when explicitly allowed
+        explicit_src = (task.get("transcript_source") or "").strip()
+        if explicit_src:
+            src = explicit_src
+        elif allow_disk_fallback and task.get("status") not in ACTIVE_STATUSES:
+            src = infer_transcript_source(base_dir, explicit=None)
         else:
-            src = infer_transcript_source(base_dir, explicit=explicit_src)
+            src = ""
+
         if src:
             enriched["transcript_source"] = src
             enriched["transcript_source_label"] = TRANSCRIPT_SOURCE_LABELS.get(src, src)
         else:
             enriched["transcript_source_label"] = ""
 
-        if not base_dir or task.get("status") != "SUCCEEDED":
-            return enriched
-        ins_path = base_dir / "insight.json"
-        if not ins_path.is_file():
-            return enriched
-        try:
-            ins = json.loads(ins_path.read_text(encoding="utf-8"))
-            if isinstance(ins, dict):
-                motivations = ins.get("motivations") or []
-                top_m = motivations[0].get("type", "") if motivations and isinstance(motivations[0], dict) else ""
-                enriched["insight_summary"] = {
-                    "value_score": ins.get("value_score"),
-                    "content_style": ins.get("content_style") or "",
-                    "watch_recommendation": ins.get("watch_recommendation") or "",
-                    "top_motivation": top_m,
-                }
-        except Exception:  # noqa: BLE001
-            pass
+        # insight_summary is already attached directly from SQLite columns by TaskStore._row_to_dict()
+        if (
+            allow_disk_fallback
+            and not enriched.get("insight_summary")
+            and base_dir
+            and task.get("status") == "SUCCEEDED"
+        ):
+            ins_path = base_dir / "insight.json"
+            if ins_path.is_file():
+                try:
+                    ins = json.loads(ins_path.read_text(encoding="utf-8"))
+                    if isinstance(ins, dict):
+                        motivations = ins.get("motivations") or []
+                        top_m = (
+                            motivations[0].get("type", "")
+                            if motivations and isinstance(motivations[0], dict)
+                            else ""
+                        )
+                        enriched["insight_summary"] = {
+                            "value_score": ins.get("value_score"),
+                            "content_style": ins.get("content_style") or "",
+                            "watch_recommendation": ins.get("watch_recommendation") or "",
+                            "top_motivation": top_m,
+                        }
+                except Exception:  # noqa: BLE001
+                    pass
         return enriched
+
+    @app.get("/api/tasks/facets", dependencies=[Depends(require_auth)])
+    def get_task_facets(archived: bool = Query(default=False)) -> dict[str, Any]:
+        _auto_sync_notes_if_changed()
+        return store.get_facets(archived=archived)
 
     @app.get("/api/tasks", dependencies=[Depends(require_auth)])
     def list_tasks(
-        q: str = Query(default="", description="按标题/UP主/BV号搜索"),
-        status_filter: str = Query(default="", alias="status", description="状态过滤，支持 ACTIVE"),
+        q: str = Query(default="", description="按标题/UP主/BV号/分类/结论搜索"),
+        status_filter: str = Query(default="", alias="status", description="状态过滤，支持 ACTIVE / ARCHIVED"),
+        style: str = Query(default="", description="内容分类过滤"),
+        author: str = Query(default="", description="UP主过滤"),
+        min_score: Optional[int] = Query(default=None, ge=1, le=10, description="最低 AI 价值评分"),
+        sort: str = Query(default="newest", description="排序方式：newest / score_desc / oldest"),
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
         _auto_sync_notes_if_changed()
-        total, items = store.list_tasks(query=q, status=status_filter, limit=limit, offset=offset)
+        sort_norm = sort if sort in {"newest", "score_desc", "oldest"} else "newest"
+        total, items = store.list_tasks(
+            query=q,
+            status=status_filter,
+            style=style,
+            author=author,
+            min_score=min_score,
+            sort=sort_norm,
+            limit=limit,
+            offset=offset,
+        )
         return {"total": total, "items": [_attach_insight_summary(t) for t in items]}
 
     @app.get("/api/tasks/{task_id}", dependencies=[Depends(require_auth)])
@@ -397,7 +539,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
                 except OSError:
                     ocr_notes_text = None
 
-        enriched_task = _attach_insight_summary(task)
+        enriched_task = _attach_insight_summary(task, allow_disk_fallback=True)
         return {
             "task": enriched_task,
             "filename": summary_path.name,

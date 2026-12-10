@@ -32,21 +32,42 @@
           <span style="font-weight:600;color:#e2e8f0;font-size:13px;">任务列表</span>
         </div>
         <form class="box" id="submitForm">
-          <textarea id="sourceInput" placeholder="粘贴 B 站分享文案、b23.tv 短链、视频链接或 BV 号..." required></textarea>
+          <textarea id="sourceInput" placeholder="粘贴 B 站分享文案、视频 / 分 P / 合集链接或 BV 号..." required></textarea>
           <div class="row">
             <select id="cliSelect" title="AI CLI"></select>
             <input id="modelInput" placeholder="模型(可选)" />
-            <button type="submit" class="primary" id="btnSubmit" style="flex:0 0 auto;">提交总结</button>
+            <button type="button" id="btnInspect" title="解析视频分 P 或所属合集/收藏夹并批量选集" style="flex:0 0 auto;">选集</button>
+            <button type="submit" class="primary" id="btnSubmit" style="flex:0 0 auto;">提交</button>
           </div>
         </form>
         <div class="box">
-          <input id="searchInput" placeholder="搜索历史：标题 / UP主 / BV号..." />
+          <input id="searchInput" placeholder="搜索：标题 / UP主 / 分类 / 结论..." />
           <div class="filters" id="statusFilters">
             <span class="chip active" data-status="">全部</span>
             <span class="chip" data-status="ACTIVE">进行中</span>
             <span class="chip" data-status="SUCCEEDED">已完成</span>
             <span class="chip" data-status="FAILED">失败</span>
             <span class="chip" data-status="ARCHIVED">已归档</span>
+          </div>
+          <div class="filter-bar">
+            <select id="styleFilter" title="按内容分类筛选" aria-label="内容分类筛选">
+              <option value="">全部分类</option>
+            </select>
+            <select id="scoreFilter" title="按 AI 价值评分筛选" aria-label="评分筛选">
+              <option value="">评分</option>
+              <option value="8">≥ 8 分</option>
+              <option value="7">≥ 7 分</option>
+              <option value="6">≥ 6 分</option>
+            </select>
+            <select id="sortSelect" title="排序方式" aria-label="排序方式">
+              <option value="newest">最新</option>
+              <option value="score_desc">高分</option>
+              <option value="oldest">最早</option>
+            </select>
+          </div>
+          <div class="filter-summary" id="filterSummary" style="display:none;">
+            <span id="filterSummaryText"></span>
+            <button type="button" class="link-btn" id="btnResetFilters">重置</button>
           </div>
         </div>
         <div class="task-list" id="taskList"><div class="empty">加载中...</div></div>
@@ -124,6 +145,35 @@
         <button class="sm" id="btnEventsClose" aria-label="关闭日志">✕</button>
       </div>
       <div class="modal-log-body" id="eventsModalBody"><div class="empty">加载中...</div></div>
+    </div>
+  </div>
+  <div class="modal-bg" id="pickerModal" role="dialog" aria-modal="true">
+    <div class="modal modal-lg picker-modal">
+      <div class="modal-hdr">
+        <div>
+          <h3>合集 / 分 P 选集提交</h3>
+          <div class="picker-subtitle" id="pickerSubtitle"></div>
+        </div>
+        <button type="button" class="sm" id="btnPickerClose" aria-label="关闭选集">✕</button>
+      </div>
+      <div class="detail-tabs picker-tabs" id="pickerTabs" style="display:none;"></div>
+      <div class="picker-toolbar" id="pickerToolbar" style="display:none;">
+        <input id="pickerFilterInput" placeholder="过滤分集标题或序号..." />
+        <div class="picker-quick-btns">
+          <button type="button" class="sm" id="btnPickerSelectUnsum">未总结</button>
+          <button type="button" class="sm" id="btnPickerSelectAll">全选</button>
+          <button type="button" class="sm" id="btnPickerInvert">反选</button>
+          <button type="button" class="sm" id="btnPickerClear">清空</button>
+        </div>
+      </div>
+      <div class="picker-list" id="pickerList"></div>
+      <div class="picker-footer">
+        <span class="picker-count" id="pickerSelectedCount"></span>
+        <div class="picker-footer-actions">
+          <button type="button" id="btnPickerCancel">取消</button>
+          <button type="button" class="primary" id="btnPickerSubmit" disabled>批量提交</button>
+        </div>
+      </div>
     </div>
   </div>
   <div class="modal-bg" id="mermaidModal" role="dialog" aria-modal="true">

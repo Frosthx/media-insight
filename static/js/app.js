@@ -2,6 +2,12 @@ import { closeBiliAuthModal, initBiliAuth, refreshBiliAuthStatus } from "./bili-
 import { renderMarkdown } from "./markdown.js";
 import { closeMermaidLightbox, hydrateRichBlocks, initMermaidLightbox } from "./mermaid.js";
 import {
+  closeEpisodePicker,
+  initEpisodePicker,
+  looksLikeCollectionUrl,
+  openEpisodePicker,
+} from "./picker.js";
+import {
   applyFloatingPlayerPos,
   closeFloatingPlayer,
   fpState,
@@ -53,6 +59,91 @@ function populateSelects() {
   fill($("rerunCli"), state.config.clis, state.config.default_cli);
 }
 
+function renderFacetSelects() {
+  const styleEl = $("styleFilter");
+  if (!styleEl) return;
+  const styles = state.facets?.styles || [];
+  const opts = ['<option value="">全部分类</option>'];
+  for (const s of styles) {
+    opts.push(`<option value="${esc(s.name)}" title="${esc(s.name)}">${esc(shortContentStyle(s.name))} (${s.count})</option>`);
+  }
+  if (state.styleFilter && !styles.some((s) => s.name === state.styleFilter)) {
+    opts.push(`<option value="${esc(state.styleFilter)}">${esc(state.styleFilter)}</option>`);
+  }
+  styleEl.innerHTML = opts.join("");
+  styleEl.value = state.styleFilter || "";
+}
+
+function renderFilterSummary() {
+  const box = $("filterSummary");
+  const txt = $("filterSummaryText");
+  if (!box || !txt) return;
+  const activeParts = [];
+  if (state.styleFilter) activeParts.push(`分类: ${state.styleFilter}`);
+  if (state.authorFilter) activeParts.push(`UP: ${state.authorFilter}`);
+  if (state.minScore) activeParts.push(`≥ ${state.minScore} 分`);
+  if (state.sort && state.sort !== "newest") {
+    activeParts.push(state.sort === "score_desc" ? "高分优先" : "最早优先");
+  }
+  const hasFilter = Boolean(state.query || activeParts.length);
+  if (!hasFilter) {
+    box.style.display = "none";
+    return;
+  }
+  const summary = activeParts.length
+    ? `${activeParts.join(" · ")} · 共 ${state.totalTasks} 条`
+    : `匹配 ${state.totalTasks} 条`;
+  txt.textContent = summary;
+  txt.title = summary;
+  box.style.display = "flex";
+}
+
+async function refreshFacets() {
+  try {
+    const archived = state.statusFilter === "ARCHIVED" ? "true" : "false";
+    const data = await api(`/api/tasks/facets?archived=${archived}`);
+    state.facets = data || { styles: [], authors: [], total: 0, scored_count: 0 };
+    renderFacetSelects();
+  } catch (e) {
+    if (!e.isAbort && !e.isAuth && !e.isNetwork) {
+      // Non-fatal; keep existing facet options
+    }
+  }
+}
+
+function applyQuickFilter({ style, author } = {}) {
+  if (style !== undefined) {
+    state.styleFilter = state.styleFilter === style ? "" : style;
+    const sel = $("styleFilter");
+    if (sel) sel.value = state.styleFilter;
+  }
+  if (author !== undefined) {
+    state.authorFilter = state.authorFilter === author ? "" : author;
+  }
+  if (isMobileView()) setViewingDetail(false);
+  else if (!isSidebarPinned()) setSidebarPinned(true, false);
+  refreshAll();
+  const label = style
+    ? state.styleFilter ? `已筛选分类：${state.styleFilter}` : "已取消分类筛选"
+    : author
+      ? state.authorFilter ? `已筛选 UP 主：${state.authorFilter}` : "已取消 UP 主筛选"
+      : "";
+  if (label) toast(label);
+}
+
+function resetFilters() {
+  state.query = "";
+  state.styleFilter = "";
+  state.authorFilter = "";
+  state.minScore = "";
+  state.sort = "newest";
+  if ($("searchInput")) $("searchInput").value = "";
+  if ($("styleFilter")) $("styleFilter").value = "";
+  if ($("scoreFilter")) $("scoreFilter").value = "";
+  if ($("sortSelect")) $("sortSelect").value = "newest";
+  refreshAll();
+}
+
 function renderInsightOverview(insight) {
   if (!insight) return "";
   const sc = insight.value_score;
@@ -64,7 +155,7 @@ function renderInsightOverview(insight) {
     <section class="intel-card">
       ${hasBadges ? `
         <div class="intel-head">
-          ${insight.content_style ? `<span class="badge st-run">${esc(insight.content_style)}</span>` : ""}
+          ${insight.content_style ? `<span class="badge st-run filter-link" data-filter-style="${esc(insight.content_style)}" title="点击按此分类筛选列表">${esc(insight.content_style)}</span>` : ""}
           ${hasScore ? `<span class="score-pill ${scCls}">AI 价值 ${esc(sc)}/10</span>` : ""}
           ${insight.watch_recommendation ? `<span class="badge st-ok">${esc(insight.watch_recommendation)}</span>` : ""}
         </div>` : ""}
@@ -447,7 +538,7 @@ function renderDetail(force = false) {
           <div class="task-meta" style="margin-top:6px;">
             ${badgeHtml(task.status)}
             ${isActive ? "" : sourceBadgeHtml(task.transcript_source, task.transcript_source_label)}
-            ${task.author ? `<span>UP: ${esc(task.author)}</span>` : ""}
+            ${task.author ? `<span class="filter-link" data-filter-author="${esc(task.author)}" title="点击筛选该 UP 主的全部记录">UP: ${esc(task.author)}</span>` : ""}
             ${task.duration_str ? `<span>时长 ${esc(task.duration_str)}</span>` : ""}
             <span>模板: ${esc(task.prompt)}</span><span>CLI: ${esc(task.cli)}</span>${videoLink}
           </div>
@@ -486,6 +577,12 @@ function renderDetail(force = false) {
     if (el) el.onclick = fn;
   };
   hydrateRichBlocks(pane).then(() => runActiveTocUpdate());
+  pane.querySelectorAll("[data-filter-style]").forEach((el) => {
+    el.onclick = () => applyQuickFilter({ style: el.dataset.filterStyle || "" });
+  });
+  pane.querySelectorAll("[data-filter-author]").forEach((el) => {
+    el.onclick = () => applyQuickFilter({ author: el.dataset.filterAuthor || "" });
+  });
   pane.querySelectorAll(".detail-tab").forEach((btn) => {
     btn.onclick = () => {
       const next = btn.dataset.tab || "report";
@@ -711,13 +808,24 @@ async function refreshAll(silent = false) {
   const qs = new URLSearchParams({ limit: "200" });
   if (state.query) qs.set("q", state.query);
   if (state.statusFilter) qs.set("status", state.statusFilter);
+  if (state.styleFilter) qs.set("style", state.styleFilter);
+  if (state.authorFilter) qs.set("author", state.authorFilter);
+  if (state.minScore) qs.set("min_score", state.minScore);
+  if (state.sort && state.sort !== "newest") qs.set("sort", state.sort);
   let authBlocked = false;
   try {
+    const prevDoneCount = state.tasks.filter((t) => t.status === "SUCCEEDED").length;
     const data = await api(`/api/tasks?${qs.toString()}`, { signal: ac.signal });
     if (seq !== state.listSeq) return;
     state.pollFailures = 0;
     state.tasks = data.items || [];
+    state.totalTasks = typeof data.total === "number" ? data.total : state.tasks.length;
+    renderFilterSummary();
     renderList();
+    const newDoneCount = state.tasks.filter((t) => t.status === "SUCCEEDED").length;
+    if (!silent || newDoneCount !== prevDoneCount) {
+      refreshFacets();
+    }
     const curId = state.selectedId;
     const cur = state.tasks.find((t) => t.task_id === curId);
     if (cur) {
@@ -797,6 +905,10 @@ function bindGlobalEvents() {
     ev.preventDefault();
     const src = $("sourceInput").value.trim();
     if (!src) return;
+    if (looksLikeCollectionUrl(src)) {
+      openEpisodePicker(src);
+      return;
+    }
     $("btnSubmit").disabled = true;
     try {
       const res = await api("/api/tasks", {
@@ -820,6 +932,10 @@ function bindGlobalEvents() {
     }
   };
 
+  $("btnInspect").onclick = () => {
+    openEpisodePicker($("sourceInput").value.trim());
+  };
+
   let searchTimer = null;
   $("searchInput").oninput = (e) => {
     clearTimeout(searchTimer);
@@ -841,6 +957,20 @@ function bindGlobalEvents() {
         refreshAll();
       };
     });
+
+  $("styleFilter").onchange = (e) => {
+    state.styleFilter = e.target.value || "";
+    refreshAll();
+  };
+  $("scoreFilter").onchange = (e) => {
+    state.minScore = e.target.value || "";
+    refreshAll();
+  };
+  $("sortSelect").onchange = (e) => {
+    state.sort = e.target.value || "newest";
+    refreshAll();
+  };
+  $("btnResetFilters").onclick = resetFilters;
 
   $("btnToken").onclick = () => {
     $("tokenInput").value = getToken();
@@ -901,6 +1031,7 @@ function bindGlobalEvents() {
     }
     if (ev.key === "Escape") {
       if ($("mermaidModal").classList.contains("open")) { closeMermaidLightbox(); return; }
+      if ($("pickerModal").classList.contains("open")) { closeEpisodePicker(); return; }
       if ($("tokenModal").classList.contains("open")) { $("tokenModal").classList.remove("open"); return; }
       if ($("rerunModal").classList.contains("open")) { $("rerunModal").classList.remove("open"); return; }
       if (state.showEvents) { closeEventsModal(); return; }
@@ -949,6 +1080,12 @@ async function init() {
   initFloatingPlayer();
   initSidebar();
   initBiliAuth();
+  initEpisodePicker({
+    onSubmitted: async (firstTaskId) => {
+      await refreshAll();
+      if (firstTaskId) selectTask(firstTaskId, true);
+    },
+  });
   bindGlobalEvents();
 
   if ("serviceWorker" in navigator) {
