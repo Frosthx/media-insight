@@ -17,7 +17,10 @@ class QuietPollingAccessFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         args = record.args
         if isinstance(args, tuple) and len(args) >= 5:
-            method, path, status_code = str(args[1]), str(args[2]), int(args[4])
+            try:
+                method, path, status_code = str(args[1]), str(args[2]), int(args[4])
+            except (ValueError, TypeError):
+                return True
             if status_code < 400 and method == "GET":
                 if (
                     path == "/api/health"

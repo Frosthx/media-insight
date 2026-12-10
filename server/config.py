@@ -62,9 +62,45 @@ def _resolve_skill_dir() -> Path:
     return Path("~/.agents/skills/bili-summarizer").expanduser().resolve()
 
 
+def _env_int(
+    name: str,
+    default: int,
+    min_val: int | None = None,
+    max_val: int | None = None,
+    fallback_env: str | None = None,
+) -> int:
+    raw = os.getenv(name)
+    if (raw is None or not raw.strip()) and fallback_env:
+        raw = os.getenv(fallback_env)
+    val = default
+    if raw is not None and raw.strip():
+        try:
+            val = int(raw.strip())
+        except ValueError:
+            val = default
+    if min_val is not None:
+        val = max(min_val, val)
+    if max_val is not None:
+        val = min(max_val, val)
+    return val
+
+
+def _env_float(name: str, default: float, min_val: float | None = None) -> float:
+    raw = os.getenv(name)
+    val = default
+    if raw is not None and raw.strip():
+        try:
+            val = float(raw.strip())
+        except ValueError:
+            val = default
+    if min_val is not None:
+        val = max(min_val, val)
+    return val
+
+
 def load_settings() -> Settings:
     data_dir = Path(
-        os.getenv("MEDIA_INSIGHT_DATA_DIR", "~/.local/share/media-insight")
+        os.getenv("MEDIA_INSIGHT_DATA_DIR", "~/.local/share/media-insight") or "~/.local/share/media-insight"
     ).expanduser().resolve()
     notes_dir_raw = os.getenv("BILI_NOTES_DIR", "").strip()
     notes_dir = (
@@ -92,13 +128,10 @@ def load_settings() -> Settings:
 
     cookies_file_raw = os.getenv("BILI_COOKIES_FILE", "").strip()
     api_token_raw = os.getenv("BILI_API_TOKEN", "").strip()
-    max_workers_raw = (
-        os.getenv("MEDIA_INSIGHT_MAX_WORKERS") or os.getenv("BILI_MAX_WORKERS") or "2"
-    ).strip()
 
     return Settings(
         host=os.getenv("BILI_SERVER_HOST", "127.0.0.1").strip() or "127.0.0.1",
-        port=int(os.getenv("BILI_SERVER_PORT", "8787")),
+        port=_env_int("BILI_SERVER_PORT", 8787, min_val=1, max_val=65535),
         data_dir=data_dir,
         skill_dir=skill_dir,
         notes_dir=notes_dir,
@@ -110,11 +143,11 @@ def load_settings() -> Settings:
         cookies_from_browser=os.getenv("BILI_COOKIES_FROM_BROWSER", "edge").strip(),
         cookies_file=cookies_file_raw or None,
         api_token=api_token_raw or None,
-        heartbeat_interval=int(os.getenv("BILI_HEARTBEAT_INTERVAL", "15")),
-        idle_timeout=int(os.getenv("BILI_IDLE_TIMEOUT", "180")),
-        timeout=int(os.getenv("BILI_TIMEOUT", "600")),
-        max_workers=max(1, int(max_workers_raw or "2")),
-        media_ttl_days=max(0.0, float(os.getenv("MEDIA_INSIGHT_MEDIA_TTL_DAYS", "3"))),
-        media_cleanup_hour=max(0, min(23, int(os.getenv("MEDIA_INSIGHT_CLEANUP_HOUR", "0")))),
-        ocr_max_duration=max(0, int(os.getenv("MEDIA_INSIGHT_OCR_MAX_DURATION", "3600"))),
+        heartbeat_interval=_env_int("BILI_HEARTBEAT_INTERVAL", 15, min_val=0),
+        idle_timeout=_env_int("BILI_IDLE_TIMEOUT", 180, min_val=0),
+        timeout=_env_int("BILI_TIMEOUT", 600, min_val=0),
+        max_workers=_env_int("MEDIA_INSIGHT_MAX_WORKERS", 2, min_val=1, fallback_env="BILI_MAX_WORKERS"),
+        media_ttl_days=_env_float("MEDIA_INSIGHT_MEDIA_TTL_DAYS", 3.0, min_val=0.0),
+        media_cleanup_hour=_env_int("MEDIA_INSIGHT_CLEANUP_HOUR", 0, min_val=0, max_val=23),
+        ocr_max_duration=_env_int("MEDIA_INSIGHT_OCR_MAX_DURATION", 3600, min_val=0),
     )

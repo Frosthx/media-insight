@@ -359,20 +359,47 @@ def _extract_frame_bands(
 
 
 def _merge_temporal_entries(raw_entries: list[tuple[float, str]], sim_threshold: float = 0.78) -> list[tuple[float, str]]:
-    """Merge consecutive duplicate or near-duplicate timestamped texts."""
-    merged: list[tuple[float, str]] = []
+    """Merge consecutive duplicate or near-duplicate timestamped texts using rolling last-seen time."""
+    # Track (first_ts, last_ts, text) so static slides/captions lasting 20s+ merge into a single entry
+    merged: list[tuple[float, float, str]] = []
     for ts, txt in raw_entries:
         if not txt.strip():
             continue
         if merged:
-            prev_ts, prev_txt = merged[-1]
-            if ts - prev_ts <= 8.0 and _char_similarity(prev_txt, txt) >= sim_threshold:
-                # Keep the longer / cleaner version
-                if len(_norm_text(txt)) > len(_norm_text(prev_txt)):
-                    merged[-1] = (prev_ts, txt)
+            first_ts, last_ts, prev_txt = merged[-1]
+            if ts - last_ts <= 8.0 and _char_similarity(prev_txt, txt) >= sim_threshold:
+                best_txt = txt if len(_norm_text(txt)) > len(_norm_text(prev_txt)) else prev_txt
+                merged[-1] = (first_ts, ts, best_txt)
                 continue
-        merged.append((ts, txt))
-    return merged
+        merged.append((ts, ts, txt))
+    return [(first_ts, txt) for first_ts, _last_ts, txt in merged]
+
+
+def _select_within_budget(
+    combined: list[tuple[float, str, str]],
+    max_chars: int = 8000,
+) -> list[str]:
+    """Format entries within ``max_chars``, uniformly downsampling full timeline if over budget."""
+    formatted = [f"[{_format_mmss(ts)}] [{tag}] {txt}" for ts, tag, txt in combined]
+    if not formatted:
+        return []
+    total_len = sum(len(line) + 1 for line in formatted)
+    if total_len <= max_chars:
+        return formatted
+
+    # Estimate how many evenly spaced items fit inside max_chars (preserving start, middle, end)
+    avg_len = max(20.0, total_len / len(formatted))
+    target_n = max(1, min(len(formatted), int(max_chars / avg_len)))
+    while target_n >= 1:
+        if target_n == 1:
+            picked = [formatted[0]]
+        else:
+            indices = sorted({round(i * (len(formatted) - 1) / (target_n - 1)) for i in range(target_n)})
+            picked = [formatted[idx] for idx in indices]
+        if sum(len(line) + 1 for line in picked) <= max_chars:
+            return picked
+        target_n = max(1, int(target_n * 0.85) if target_n > 10 else target_n - 1)
+    return [formatted[0][:max_chars]]
 
 
 def scan_video_ocr_raw(
@@ -534,7 +561,9 @@ def build_ocr_notes_from_frames(
         nt = _norm_text(txt)
         if len(nt) < 5:
             continue
-        if any(ts - rts <= 35.0 and _char_similarity(nt, rnt) >= 0.70 for rts, rnt in recent_overlay_norms):
+        # Prune stale entries older than 35s to keep dedup O(1) amortized
+        recent_overlay_norms = [(rts, rnt) for rts, rnt in recent_overlay_norms if ts - rts <= 35.0]
+        if any(_char_similarity(nt, rnt) >= 0.70 for _rts, rnt in recent_overlay_norms):
             continue
         if has_transcript:
             asr_ctx = _transcript_around(transcript_blocks, ts, window_sec=22.0)
@@ -543,11 +572,11 @@ def build_ocr_notes_from_frames(
         recent_overlay_norms.append((ts, nt))
         delta_overlays.append((ts, txt))
 
-    # 4. Assemble concise ocr_notes.txt for the AI analyst (cap size to prevent prompt bloat)
+    # 4. Assemble concise ocr_notes.txt covering the FULL timeline (uniformly downsampled if >8000 chars)
     combined: list[tuple[float, str, str]] = []
-    for ts, txt in delta_bottom[:90]:
+    for ts, txt in delta_bottom:
         combined.append((ts, "硬字幕校对" if has_transcript else "画面字幕", txt))
-    for ts, txt in delta_overlays[:60]:
+    for ts, txt in delta_overlays:
         combined.append((ts, "画面文字", txt))
     combined.sort(key=lambda item: item[0])
 
@@ -563,15 +592,10 @@ def build_ocr_notes_from_frames(
         note_lines.append("# 说明：视频缺少可用语音/字幕，以下为画面提取的字幕与文字内容。")
     note_lines.append("")
 
-    total_chars = 0
-    kept_entries = 0
-    for ts, tag, txt in combined:
-        line = f"[{_format_mmss(ts)}] [{tag}] {txt}"
-        if total_chars + len(line) > 8000:
-            break
-        note_lines.append(line)
-        total_chars += len(line)
-        kept_entries += 1
+    selected_lines = _select_within_budget(combined, max_chars=8000)
+    note_lines.extend(selected_lines)
+    total_chars = sum(len(line) for line in selected_lines)
+    kept_entries = len(selected_lines)
 
     ocr_notes_path = task_dir / "ocr_notes.txt"
     ocr_notes_path.write_text("\n".join(note_lines) + "\n", encoding="utf-8")

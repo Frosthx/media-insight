@@ -18,7 +18,7 @@ struct FrameResult: Encodable {
     let obs: [ObsItem]
 }
 
-func makeGrayThumbnail(_ cgImage: CGImage, width: Int = 64, height: Int = 36) -> [UInt8]? {
+func makeGrayThumbnail(_ cgImage: CGImage, width: Int = 128, height: Int = 72) -> [UInt8]? {
     var pixels = [UInt8](repeating: 0, count: width * height)
     let colorSpace = CGColorSpaceCreateDeviceGray()
     guard let ctx = CGContext(
@@ -35,7 +35,7 @@ func makeGrayThumbnail(_ cgImage: CGImage, width: Int = 64, height: Int = 36) ->
     return pixels
 }
 
-func meanAbsDiff(_ a: [UInt8], _ b: [UInt8], startRow: Int = 0, width: Int = 64) -> Double {
+func meanAbsDiff(_ a: [UInt8], _ b: [UInt8], startRow: Int = 0, width: Int = 128) -> Double {
     let startIdx = startRow * width
     guard a.count == b.count, startIdx < a.count else { return 255.0 }
     var sum: Int = 0
@@ -111,10 +111,11 @@ for i in 0..<files.count {
             return
         }
         if let prev = prevThumb {
-            // Check both full frame and bottom subtitle region (rows 24..36 of 36)
-            let fullDiff = meanAbsDiff(prev, thumb, startRow: 0)
-            let bottomDiff = meanAbsDiff(prev, thumb, startRow: 24)
-            if fullDiff < diffThreshold && bottomDiff < diffThreshold {
+            // Check both full frame and bottom subtitle region (rows 48..72 of 72) with tighter subtitle sensitivity
+            let fullDiff = meanAbsDiff(prev, thumb, startRow: 0, width: 128)
+            let bottomDiff = meanAbsDiff(prev, thumb, startRow: 48, width: 128)
+            let bottomThreshold = min(diffThreshold, 1.8)
+            if fullDiff < diffThreshold && bottomDiff < bottomThreshold {
                 needOCR[i] = false
                 return
             }
@@ -127,7 +128,7 @@ for i in 0..<files.count {
 var ocrMap = [[ObsItem]](repeating: [], count: files.count)
 let lock = NSLock()
 let activeIndices = (0..<files.count).filter { needOCR[$0] }
-let maxWorkers = max(2, min(4, ProcessInfo.processInfo.activeProcessorCount))
+let maxWorkers = max(1, min(3, ProcessInfo.processInfo.activeProcessorCount / 2))
 let sem = DispatchSemaphore(value: maxWorkers)
 let group = DispatchGroup()
 let queue = DispatchQueue(label: "media-insight.vision-ocr", attributes: .concurrent)

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -50,7 +52,14 @@ def _ensure_hf_endpoint(model_repo: str) -> None:
     if os.environ.get("HF_ENDPOINT"):
         return
     cache_key = "models--" + model_repo.replace("/", "--")
-    cache_dir = Path.home() / ".cache" / "huggingface" / "hub" / cache_key / "snapshots"
+    hub_cache = os.environ.get("HF_HUB_CACHE")
+    if hub_cache:
+        hub_root = Path(hub_cache).expanduser()
+    elif os.environ.get("HF_HOME"):
+        hub_root = Path(os.environ["HF_HOME"]).expanduser() / "hub"
+    else:
+        hub_root = Path.home() / ".cache" / "huggingface" / "hub"
+    cache_dir = hub_root / cache_key / "snapshots"
     if cache_dir.is_dir() and any(cache_dir.iterdir()):
         return
     try:
@@ -58,7 +67,35 @@ def _ensure_hf_endpoint(model_repo: str) -> None:
         with urllib.request.urlopen(req, timeout=2.5):
             return
     except Exception:  # noqa: BLE001
-        os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+        mirror = "https://hf-mirror.com"
+        os.environ["HF_ENDPOINT"] = mirror
+        # huggingface_hub reads ENDPOINT at import time; patch it directly if already imported
+        hf_const = sys.modules.get("huggingface_hub.constants")
+        if hf_const is not None and hasattr(hf_const, "ENDPOINT"):
+            setattr(hf_const, "ENDPOINT", mirror)
+
+
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_OR_KANA_RE = re.compile(r"[A-Za-z\u3040-\u30ff]")
+
+
+def infer_asr_language_and_prompt(metadata: Optional[dict[str, Any]] = None) -> tuple[Optional[str], Optional[str]]:
+    """Choose 'zh' + Chinese prompt when metadata looks Chinese; otherwise let Whisper auto-detect."""
+    if not metadata:
+        return "zh", build_asr_initial_prompt(None)
+    sample = " ".join(
+        [
+            str(metadata.get("title") or ""),
+            str(metadata.get("description") or "")[:200],
+            " ".join(str(t) for t in (metadata.get("tags") or [])[:8]),
+        ]
+    )
+    cjk_count = len(_CJK_CHAR_RE.findall(sample))
+    other_count = len(_LATIN_OR_KANA_RE.findall(sample))
+    # Purely non-CJK videos (e.g. raw English/Japanese uploads) should auto-detect language
+    if cjk_count == 0 and other_count >= 6:
+        return None, None
+    return "zh", build_asr_initial_prompt(metadata)
 
 
 def _format_srt_timestamp(seconds: float) -> str:
@@ -234,7 +271,18 @@ class MlxWhisperTranscriber(Transcriber):
             kwargs["initial_prompt"] = initial_prompt
 
         with _MLX_TRANSCRIBE_LOCK:
-            result = mlx_whisper.transcribe(str(audio_path), **kwargs)
+            try:
+                result = mlx_whisper.transcribe(str(audio_path), **kwargs)
+            finally:
+                try:
+                    import mlx.core as mx  # type: ignore[import-untyped]
+
+                    if hasattr(mx, "clear_cache"):
+                        mx.clear_cache()
+                    elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
+                        mx.metal.clear_cache()
+                except Exception:  # noqa: BLE001
+                    pass
         segments = result.get("segments") or []
 
         srt_entries: list[str] = []

@@ -1,7 +1,38 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SERVER_URL="${BILI_SERVER_URL:-http://127.0.0.1:${BILI_SERVER_PORT:-8787}}"
+# Optionally load ~/.config/media-insight/env (or legacy path) as defaults
+for ENV_FILE in "${HOME}/.config/media-insight/env" "${HOME}/.config/bili-summarizer-server/env"; do
+  if [[ -f "${ENV_FILE}" ]]; then
+    while IFS= read -r raw_line || [[ -n "${raw_line}" ]]; do
+      line="${raw_line%$'\r'}"
+      line="${line#"${line%%[![:space:]]*}"}"
+      [[ -z "${line}" || "${line}" == \#* ]] && continue
+      if [[ "${line}" == *=* ]]; then
+        key="${line%%=*}"
+        val="${line#*=}"
+        key="${key%"${key##*[![:space:]]}"}"
+        val="${val#"${val%%[![:space:]]*}"}"
+        val="${val%"${val##*[![:space:]]}"}"
+        if [[ "${#val}" -ge 2 ]]; then
+          if [[ "${val:0:1}" == '"' && "${val: -1}" == '"' ]] || [[ "${val:0:1}" == "'" && "${val: -1}" == "'" ]]; then
+            val="${val:1:${#val}-2}"
+          fi
+        fi
+        if [[ "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ && -z "${!key:-}" ]]; then
+          export "${key}=${val}"
+        fi
+      fi
+    done < "${ENV_FILE}"
+    break
+  fi
+done
+
+CLIENT_HOST="${BILI_SERVER_HOST:-127.0.0.1}"
+if [[ "${CLIENT_HOST}" == "0.0.0.0" || "${CLIENT_HOST}" == "::" ]]; then
+  CLIENT_HOST="127.0.0.1"
+fi
+SERVER_URL="${MEDIA_INSIGHT_SERVER_URL:-${BILI_SERVER_URL:-http://${CLIENT_HOST}:${BILI_SERVER_PORT:-8787}}}"
 API_TOKEN="${BILI_API_TOKEN:-}"
 PROMPT=""
 CLI=""
@@ -12,13 +43,19 @@ SOURCE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -p|--prompt) PROMPT="${2:-}"; shift 2 ;;
-    -c|--cli) CLI="${2:-}"; shift 2 ;;
-    -m|--model) MODEL="${2:-}"; shift 2 ;;
+    -p|--prompt)
+      [[ $# -ge 2 ]] || { echo "错误：$1 缺少参数值" >&2; exit 2; }
+      PROMPT="$2"; shift 2 ;;
+    -c|--cli)
+      [[ $# -ge 2 ]] || { echo "错误：$1 缺少参数值" >&2; exit 2; }
+      CLI="$2"; shift 2 ;;
+    -m|--model)
+      [[ $# -ge 2 ]] || { echo "错误：$1 缺少参数值" >&2; exit 2; }
+      MODEL="$2"; shift 2 ;;
     --open) OPEN_UI=1; shift ;;
     --notify) NOTIFY=1; shift ;;
     -h|--help)
-      echo "用法: $0 [B站链接或分享文案] [--prompt default] [--cli pi] [--model NAME] [--open] [--notify]"
+      echo "用法: $0 [B站链接或分享文案] [--prompt auto] [--cli pi] [--model NAME] [--open] [--notify]"
       echo "不传链接时自动读取 macOS 剪贴板 (pbpaste)。"
       exit 0 ;;
     *)

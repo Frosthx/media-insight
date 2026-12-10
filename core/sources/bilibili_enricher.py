@@ -7,6 +7,7 @@ and gracefully degrading if any individual endpoint is rate-limited or unavailab
 
 from __future__ import annotations
 
+import http.client
 import http.cookiejar
 import json
 import re
@@ -14,9 +15,19 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
+
+_ENRICH_ERRORS = (
+    urllib.error.URLError,
+    http.client.HTTPException,
+    OSError,
+    TimeoutError,
+    ValueError,
+    RuntimeError,
+)
 
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -152,11 +163,12 @@ def _build_cookie_header(
     timeout: float = 8.0,
     force_refresh_buvid: bool = False,
 ) -> str:
-    merged: dict[str, str] = {}
     file_cookies = _load_netscape_cookies(cookies_file)
-    if "buvid3" not in file_cookies:
-        merged.update(_get_buvid_cookies(timeout=timeout, force_refresh=force_refresh_buvid))
-    merged.update(file_cookies)
+    merged: dict[str, str] = dict(file_cookies)
+    # On 412 retry (force_refresh_buvid=True), refresh buvid3/buvid4 even for logged-in cookies
+    if force_refresh_buvid or "buvid3" not in merged:
+        fresh_buvid = _get_buvid_cookies(timeout=timeout, force_refresh=force_refresh_buvid)
+        merged.update(fresh_buvid)
     return "; ".join(f"{k}={v}" for k, v in merged.items() if k and v)
 
 
@@ -247,9 +259,10 @@ def _fetch_recent_works(
         f"https://api.bilibili.com/x/polymer/web-space/home/seasons_series"
         f"?mid={mid}&page_num=1&page_size=5"
     )
-    payload = _fetch_json(
+    payload = _fetch_json_with_412_retry(
         fallback_url,
         cookie_header=cookie_header,
+        cookies_file=cookies_file,
         timeout=timeout,
         referer=f"https://space.bilibili.com/{mid}/channel/collectiondetail",
     )
@@ -514,42 +527,54 @@ def enrich_bilibili_context(
             creator_verified = " / ".join(x for x in (off_title, off_desc) if x)
 
         sources_ok.append("view_detail")
-    except (urllib.error.URLError, TimeoutError, ValueError, RuntimeError) as exc:
+    except _ENRICH_ERRORS as exc:
         warnings.append(f"view/detail 抓取失败（已降级使用 yt-dlp 元数据）: {exc}")
 
-    # 2. Recent works by the same UP creator
+    # 2 & 3. Fetch creator recent works + pinned/hot comments concurrently
     recent_works: list[dict[str, Any]] = []
-    if creator_mid is not None:
-        try:
-            recent_works = _fetch_recent_works(
-                mid=creator_mid,
-                current_bvid=bvid,
-                cookie_header=cookie_header,
-                cookies_file=cookies_file,
-                limit=recent_limit,
-                timeout=timeout,
-            )
-            sources_ok.append("creator_recent_works")
-        except (urllib.error.URLError, TimeoutError, ValueError, RuntimeError) as exc:
-            warnings.append(f"UP 主近期投稿抓取失败（已跳过）: {exc}")
-
-    # 3. Pinned & top hot comments
     pinned_comments: list[dict[str, Any]] = []
     top_comments: list[dict[str, Any]] = []
-    if aid is not None:
-        try:
-            pinned_comments, top_comments = _fetch_comments(
-                aid=aid,
-                up_mid=creator_mid,
-                cookie_header=cookie_header,
-                cookies_file=cookies_file,
-                bvid=bvid,
-                limit=comments_limit,
-                timeout=timeout,
+    if creator_mid is not None or aid is not None:
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="bili-enrich") as pool:
+            fut_works = (
+                pool.submit(
+                    _fetch_recent_works,
+                    mid=creator_mid,
+                    current_bvid=bvid,
+                    cookie_header=cookie_header,
+                    cookies_file=cookies_file,
+                    limit=recent_limit,
+                    timeout=timeout,
+                )
+                if creator_mid is not None
+                else None
             )
-            sources_ok.append("comments")
-        except (urllib.error.URLError, TimeoutError, ValueError, RuntimeError) as exc:
-            warnings.append(f"评论区热评抓取失败（已跳过）: {exc}")
+            fut_comments = (
+                pool.submit(
+                    _fetch_comments,
+                    aid=aid,
+                    up_mid=creator_mid,
+                    cookie_header=cookie_header,
+                    cookies_file=cookies_file,
+                    bvid=bvid,
+                    limit=comments_limit,
+                    timeout=timeout,
+                )
+                if aid is not None
+                else None
+            )
+            if fut_works is not None:
+                try:
+                    recent_works = fut_works.result()
+                    sources_ok.append("creator_recent_works")
+                except _ENRICH_ERRORS as exc:
+                    warnings.append(f"UP 主近期投稿抓取失败（已跳过）: {exc}")
+            if fut_comments is not None:
+                try:
+                    pinned_comments, top_comments = fut_comments.result()
+                    sources_ok.append("comments")
+                except _ENRICH_ERRORS as exc:
+                    warnings.append(f"评论区热评抓取失败（已跳过）: {exc}")
 
     pinned_texts = [c["content"] for c in pinned_comments]
     extracted_links = _extract_links(description, dynamic_text, *pinned_texts)

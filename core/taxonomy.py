@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 import threading
 from pathlib import Path
 from typing import Optional
@@ -48,6 +49,12 @@ STYLE_ALIASES: dict[str, str] = {
 }
 
 PAREN_RE = re.compile(r"[（(][^）)]*[）)]")
+MARKDOWN_DECOR_RE = re.compile(r"[*_`#\[\]\"'「」【】]+")
+VALID_STYLE_RE = re.compile(r"^[\u4e00-\u9fffA-Za-z0-9]{2,8}$")
+BLOCKED_STYLES: frozenset[str] = frozenset(
+    {"未知", "其他", "其它", "暂无", "待定", "综合", "通用", "无", "n/a", "na", "none", "other", "unknown"}
+)
+MAX_REGISTERED_STYLES = 32
 _TAXONOMY_LOCK = threading.Lock()
 
 
@@ -67,9 +74,24 @@ def _save_styles_locked(path: Path, styles: list[str]) -> None:
         "schema_version": "1.0",
         "styles": styles,
     }
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            fh.flush()
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def load_content_styles(data_dir: Optional[Path] = None) -> list[str]:
@@ -100,8 +122,8 @@ def normalize_and_register_style(
     data_dir: Optional[Path] = None,
 ) -> str:
     """Clean an LLM-output content_style, map known aliases, and register clean new enums."""
-    text = PAREN_RE.sub("", str(raw_style or "")).strip()
-    if not text:
+    text = MARKDOWN_DECOR_RE.sub("", PAREN_RE.sub("", str(raw_style or ""))).strip()
+    if not text or text.lower() in BLOCKED_STYLES:
         return ""
 
     # Exact alias match before splitting slashes
@@ -125,8 +147,11 @@ def normalize_and_register_style(
         if parts:
             text = STYLE_ALIASES.get(parts[0], parts[0])
 
-    # Register genuinely new concise category (2..8 chars) into content_styles.json for future reuse
-    if 2 <= len(text) <= 8 and text not in styles:
+    if not text or text.lower() in BLOCKED_STYLES:
+        return ""
+
+    # Register genuinely new concise category (2..8 clean chars) into content_styles.json for future reuse
+    if VALID_STYLE_RE.fullmatch(text) and text not in styles:
         path = taxonomy_file_path(data_dir)
         with _TAXONOMY_LOCK:
             current = list(styles)
@@ -138,7 +163,7 @@ def normalize_and_register_style(
                         current = [str(x).strip() for x in items if str(x).strip()]
                 except (OSError, json.JSONDecodeError):
                     pass
-            if text not in current:
+            if text not in current and len(current) < MAX_REGISTERED_STYLES:
                 current.append(text)
                 _save_styles_locked(path, current)
 

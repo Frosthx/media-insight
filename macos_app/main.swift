@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var statusMenuItem: NSMenuItem!
     private var healthTimer: Timer?
+    private var healthTask: URLSessionDataTask?
 
     private var serverURL = "http://127.0.0.1:8787"
     private var apiToken = ""
@@ -25,12 +26,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        loadConfig()
         if isAnotherInstanceRunning() {
             openWebUI()
             NSApp.terminate(nil)
             return
         }
-        loadConfig()
         setupMenuBar()
         refreshHealth()
         healthTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
@@ -40,6 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         healthTimer?.invalidate()
+        healthTask?.cancel()
     }
 
     private func isAnotherInstanceRunning() -> Bool {
@@ -49,10 +51,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func expandTilde(_ path: String) -> String {
-        if path.hasPrefix("~/") {
-            return NSHomeDirectory() + String(path.dropFirst(1))
+        return (path as NSString).expandingTildeInPath
+    }
+
+    private func stripMatchingQuotes(_ value: String) -> String {
+        if value.count >= 2 {
+            if (value.hasPrefix("\"") && value.hasSuffix("\"")) || (value.hasPrefix("'") && value.hasSuffix("'")) {
+                return String(value.dropFirst().dropLast())
+            }
         }
-        return path
+        return value
     }
 
     private func loadConfig() {
@@ -60,12 +68,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for envFile in envFiles {
             if let content = try? String(contentsOfFile: envFile, encoding: .utf8) {
                 for rawLine in content.components(separatedBy: .newlines) {
-                    let line = rawLine.trimmingCharacters(in: .whitespaces)
+                    let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
                     if line.isEmpty || line.hasPrefix("#") { continue }
                     if let idx = line.firstIndex(of: "=") {
                         let k = String(line[..<idx]).trimmingCharacters(in: .whitespaces)
-                        let v = String(line[line.index(after: idx)...]).trimmingCharacters(in: .whitespaces)
-                        if !k.isEmpty { env[k] = v }
+                        let rawV = String(line[line.index(after: idx)...]).trimmingCharacters(in: .whitespaces)
+                        let v = stripMatchingQuotes(rawV)
+                        if !k.isEmpty && (env[k] ?? "").isEmpty { env[k] = v }
                     }
                 }
                 break
@@ -76,9 +85,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
            !explicitURL.trimmingCharacters(in: .whitespaces).isEmpty {
             serverURL = explicitURL.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         } else {
-            let host = env["BILI_SERVER_HOST"] ?? "127.0.0.1"
-            let port = env["BILI_SERVER_PORT"] ?? "8787"
-            serverURL = "http://\(host):\(port)"
+            var host = (env["BILI_SERVER_HOST"] ?? "127.0.0.1").trimmingCharacters(in: .whitespaces)
+            if host.isEmpty || host == "0.0.0.0" || host == "::" { host = "127.0.0.1" }
+            let port = (env["BILI_SERVER_PORT"] ?? "8787").trimmingCharacters(in: .whitespaces)
+            serverURL = "http://\(host):\(port.isEmpty ? "8787" : port)"
         }
 
         apiToken = env["BILI_API_TOKEN"] ?? ""
@@ -131,10 +141,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshHealth() {
+        healthTask?.cancel()
         guard let url = URL(string: "\(serverURL)/api/health") else { return }
         var req = URLRequest(url: url)
         req.timeoutInterval = 3.0
-        URLSession.shared.dataTask(with: req) { [weak self] _, resp, err in
+        let task = URLSession.shared.dataTask(with: req) { [weak self] _, resp, err in
+            if let urlErr = err as? URLError, urlErr.code == .cancelled { return }
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -144,7 +156,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.statusMenuItem.title = "状态：未连接 (\(self.serverURL))"
                 }
             }
-        }.resume()
+        }
+        healthTask = task
+        task.resume()
     }
 
     @objc private func openWebUI() {
@@ -169,22 +183,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func restartDaemon() {
         let uid = getuid()
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        p.arguments = ["kickstart", "-k", "gui/\(uid)/\(launchdLabel)"]
-        do {
-            try p.run()
-            p.waitUntilExit()
-            if p.terminationStatus == 0 {
-                notify("已触发后台服务重启")
-            } else {
-                notify("未检测到 launchd 服务，请先运行 scripts/install_launchd.sh")
+        let label = launchdLabel
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            p.arguments = ["kickstart", "-k", "gui/\(uid)/\(label)"]
+            do {
+                try p.run()
+                p.waitUntilExit()
+                if p.terminationStatus == 0 {
+                    self?.notify("已触发后台服务重启")
+                } else {
+                    self?.notify("未检测到 launchd 服务，请先运行 scripts/install_launchd.sh")
+                }
+            } catch {
+                self?.notify("重启失败：\(error.localizedDescription)")
             }
-        } catch {
-            notify("重启失败：\(error.localizedDescription)")
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            self?.refreshHealth()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                self?.refreshHealth()
+            }
         }
     }
 

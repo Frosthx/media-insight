@@ -8,6 +8,7 @@ import logging
 import re
 import shutil
 import sys
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
@@ -93,6 +94,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         ttl_days=settings.media_ttl_days,
         cleanup_hour=settings.media_cleanup_hour,
     )
+    sync_lock = threading.Lock()
     last_notes_mtime: list[float] = [-1.0]
 
     def _auto_sync_notes_if_changed() -> int:
@@ -102,11 +104,14 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             return 0
         if current_mtime == last_notes_mtime[0]:
             return 0
-        imported = store.import_existing_notes(settings.notes_dir)
-        last_notes_mtime[0] = current_mtime
-        if imported:
-            logger.info("auto-imported %d new notes from %s", imported, settings.notes_dir)
-        return imported
+        with sync_lock:
+            if current_mtime == last_notes_mtime[0]:
+                return 0
+            imported = store.import_existing_notes(settings.notes_dir)
+            last_notes_mtime[0] = current_mtime
+            if imported:
+                logger.info("auto-imported %d new notes from %s", imported, settings.notes_dir)
+            return imported
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -197,6 +202,17 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     @app.get("/icon-512.png", include_in_schema=False)
     def serve_icon_512() -> FileResponse:
         return FileResponse(STATIC_DIR / "icon-512.png", media_type="image/png")
+
+    @app.get("/vendor/mermaid.min.js", include_in_schema=False)
+    def serve_mermaid_vendor() -> FileResponse:
+        vendor_path = STATIC_DIR / "vendor" / "mermaid.min.js"
+        if not vendor_path.is_file():
+            raise HTTPException(status_code=404, detail="Mermaid vendor asset not found")
+        return FileResponse(
+            vendor_path,
+            media_type="application/javascript",
+            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        )
 
     # ---------- Meta & Health ----------
     @app.get("/api/health")
@@ -616,15 +632,25 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     return app
 
 
-app = create_app()
+_LAZY_APP: Optional[FastAPI] = None
+
+
+def __getattr__(name: str) -> Any:
+    global _LAZY_APP
+    if name == "app":
+        if _LAZY_APP is None:
+            _LAZY_APP = create_app()
+        return _LAZY_APP
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def run() -> None:
     import uvicorn
 
     settings = load_settings()
+    app_instance = create_app(settings)
     uvicorn.run(
-        "server.main:app",
+        app_instance,
         host=settings.host,
         port=settings.port,
         log_config=build_logging_config(),

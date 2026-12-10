@@ -12,7 +12,13 @@ from typing import Any
 TIMECODE_LINE_RE = re.compile(
     r"(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{1,3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{1,3})"
 )
-TAG_RE = re.compile(r"<[^>]+>|\{[^}]+\}")
+# Narrowly strip HTML/VTT/ASS subtitle markup without deleting code generics (List<T>) or JSON braces ({k: v})
+TAG_RE = re.compile(
+    r"</?(?:i|b|u|s|font|c|v|lang|ruby|rt|span|br|p|div)\b[^>]*>"
+    r"|<\d{1,2}:\d{2}(?::\d{2})?(?:\.\d{1,3})?>"
+    r"|\{\\[^}]+\}",
+    re.IGNORECASE,
+)
 WHITESPACE_RE = re.compile(r"\s+")
 
 
@@ -66,9 +72,12 @@ def _parse_srt_or_vtt(content: str) -> list[Cue]:
         i += 1
         text_parts: list[str] = []
         while i < total and lines[i].strip() != "":
-            # Skip NOTE / style lines in VTT
+            # Skip NOTE / style lines in VTT or numeric index immediately preceding the next SRT timecode
             candidate = lines[i].strip()
             if TIMECODE_LINE_RE.search(candidate):
+                break
+            if candidate.isdigit() and i + 1 < total and TIMECODE_LINE_RE.search(lines[i + 1].strip()):
+                i += 1
                 break
             text_parts.append(candidate)
             i += 1
@@ -162,7 +171,7 @@ def _join_texts(texts: list[str]) -> str:
         # Add a space when joining ASCII alphanumerics; use Chinese comma/space otherwise
         if last_ch.isascii() and last_ch.isalnum() and first_ch.isascii() and first_ch.isalnum():
             result += " " + nxt
-        elif last_ch in "。！？.!?；;，,：:":
+        elif last_ch in "。！？.!?；;，,：:、”》）】」』":
             result += nxt
         elif not last_ch.isascii() and not first_ch.isascii():
             result += "，" + nxt

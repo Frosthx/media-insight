@@ -81,6 +81,15 @@ def render_prompt(
     return rendered
 
 
+def _coerce_str_list(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return [cleaned] if cleaned else []
+    return []
+
+
 def load_and_normalize_insight(insight_path: Path) -> Optional[dict[str, Any]]:
     """Tolerantly read, clean, normalize, and persist structured insight.json if present."""
     if not insight_path.is_file():
@@ -88,41 +97,47 @@ def load_and_normalize_insight(insight_path: Path) -> Optional[dict[str, Any]]:
     raw = insight_path.read_text(encoding="utf-8", errors="replace").strip()
     if not raw:
         return None
-    fence_match = JSON_FENCE_RE.match(raw)
+    fence_match = JSON_FENCE_RE.search(raw)
     if fence_match:
         raw = fence_match.group(1).strip()
+    parsed: Any = None
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError:
-        # Attempt to salvage first JSON object block if trailing/leading prose leaked
-        start = raw.find("{")
-        end = raw.rfind("}")
-        if start == -1 or end <= start:
-            return None
-        try:
-            parsed = json.loads(raw[start : end + 1])
-        except json.JSONDecodeError:
-            return None
+        # Salvage first valid JSON object block even when prose/braces surround it
+        decoder = json.JSONDecoder()
+        for idx, ch in enumerate(raw):
+            if ch != "{":
+                continue
+            try:
+                candidate, _ = decoder.raw_decode(raw, idx)
+                if isinstance(candidate, dict):
+                    parsed = candidate
+                    break
+            except json.JSONDecodeError:
+                continue
     if not isinstance(parsed, dict):
         return None
 
     score_raw = parsed.get("value_score")
     score: Optional[int] = None
-    if isinstance(score_raw, (int, float)):
+    if isinstance(score_raw, (int, float)) and not isinstance(score_raw, bool):
         score = max(1, min(10, int(round(score_raw))))
     elif isinstance(score_raw, str):
-        m = re.search(r"\d+", score_raw)
+        m = re.search(r"(?<!\d)(10(?:\.0+)?|[1-9](?:\.\d+)?)(?!\d)", score_raw)
         if m:
-            score = max(1, min(10, int(m.group(0))))
+            score = max(1, min(10, int(round(float(m.group(1))))))
 
     motivations_clean: list[dict[str, str]] = []
-    for item in parsed.get("motivations") or []:
-        if isinstance(item, dict):
-            m_type = str(item.get("type") or "").strip()
-            conf = str(item.get("confidence") or "").strip()
-            ev = str(item.get("evidence") or "").strip()
-            if m_type or ev:
-                motivations_clean.append({"type": m_type, "confidence": conf, "evidence": ev})
+    raw_motivations = parsed.get("motivations")
+    if isinstance(raw_motivations, list):
+        for item in raw_motivations:
+            if isinstance(item, dict):
+                m_type = str(item.get("type") or "").strip()
+                conf = str(item.get("confidence") or "").strip()
+                ev = str(item.get("evidence") or "").strip()
+                if m_type or ev:
+                    motivations_clean.append({"type": m_type, "confidence": conf, "evidence": ev})
 
     raw_style = str(parsed.get("content_style") or "").strip()
     try:
@@ -140,12 +155,8 @@ def load_and_normalize_insight(insight_path: Path) -> Optional[dict[str, Any]]:
         "watch_recommendation": str(parsed.get("watch_recommendation") or "").strip(),
         "creator_positioning": str(parsed.get("creator_positioning") or "").strip(),
         "motivations": motivations_clean,
-        "key_takeaways": [
-            str(x).strip() for x in (parsed.get("key_takeaways") or []) if str(x).strip()
-        ],
-        "caveats": [
-            str(x).strip() for x in (parsed.get("caveats") or []) if str(x).strip()
-        ],
+        "key_takeaways": _coerce_str_list(parsed.get("key_takeaways")),
+        "caveats": _coerce_str_list(parsed.get("caveats")),
     }
 
     insight_path.write_text(
@@ -156,7 +167,14 @@ def load_and_normalize_insight(insight_path: Path) -> Optional[dict[str, Any]]:
 
 
 def _yaml_quote(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ").strip()
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("\t", " ")
+        .strip()
+    )
     return f'"{escaped}"'
 
 

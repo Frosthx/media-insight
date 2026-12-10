@@ -536,11 +536,12 @@ class TaskStore:
             return int(cur.rowcount or 0)
 
     def import_existing_notes(self, notes_dir: Path) -> int:
-        """Scan notes_dir/* and register existing summary_*.md files into SQLite."""
+        """Scan notes_dir/* outside the DB lock and register new summary_*.md files into SQLite."""
         if not notes_dir.is_dir():
             return 0
 
-        imported = 0
+        # Snapshot existing summary paths and active task dirs under lock (fast DB-only query)
+        placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
         with self._lock, self._connect() as conn:
             existing_paths = {
                 row[0]
@@ -548,98 +549,175 @@ class TaskStore:
                     "SELECT summary_path FROM tasks WHERE summary_path IS NOT NULL"
                 ).fetchall()
             }
+            active_dirs = {
+                str(Path(row[0]).resolve())
+                for row in conn.execute(
+                    f"SELECT task_dir FROM tasks WHERE task_dir IS NOT NULL AND status IN ({placeholders})",
+                    ACTIVE_STATUSES,
+                ).fetchall()
+                if row[0]
+            }
 
-            for folder in sorted(notes_dir.iterdir()):
-                if not folder.is_dir():
-                    continue
-                meta_path = folder / "metadata.json"
-                if not meta_path.is_file():
-                    continue
+        # Scan filesystem & parse metadata/frontmatter OUTSIDE self._lock so API/workers never stall
+        pending_records: list[dict[str, Any]] = []
+        try:
+            folders = sorted(notes_dir.iterdir())
+        except OSError:
+            return 0
+
+        for folder in folders:
+            if not folder.is_dir():
+                continue
+            try:
+                folder_resolved = str(folder.resolve())
+            except OSError:
+                continue
+            if folder_resolved in active_dirs:
+                continue
+
+            meta_path = folder / "metadata.json"
+            if not meta_path.is_file():
+                continue
+            try:
+                metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(metadata, dict):
+                continue
+
+            state_data: dict[str, Any] = {}
+            state_path = folder / "state.json"
+            if state_path.is_file():
                 try:
-                    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+                    loaded_state = json.loads(state_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded_state, dict):
+                        state_data = loaded_state
                 except (OSError, json.JSONDecodeError):
+                    pass
+
+            for md_path in sorted(folder.glob("summary_*.md")):
+                try:
+                    md_str = str(md_path.resolve())
+                    st = md_path.stat()
+                except OSError:
+                    continue
+                if md_str in existing_paths or st.st_size == 0:
                     continue
 
-                state_data: dict[str, Any] = {}
-                state_path = folder / "state.json"
-                if state_path.is_file():
-                    try:
-                        state_data = json.loads(state_path.read_text(encoding="utf-8"))
-                    except (OSError, json.JSONDecodeError):
-                        pass
+                fm = _parse_frontmatter(md_path)
+                prompt_name = fm.get("prompt") or md_path.stem.removeprefix("summary_") or "default"
+                cli_name = fm.get("cli") or str(state_data.get("cli") or "pi")
+                model_val = fm.get("model")
+                if model_val in {"", "default", None}:
+                    model_val = None
 
-                summary_files = sorted(folder.glob("summary_*.md"))
-                for md_path in summary_files:
-                    md_str = str(md_path.resolve())
-                    if md_str in existing_paths or md_path.stat().st_size == 0:
-                        continue
+                created_raw = fm.get("created") or state_data.get("started_at") or ""
+                if created_raw and " " in created_raw and "T" not in created_raw:
+                    created_iso = created_raw.replace(" ", "T")
+                elif created_raw:
+                    created_iso = str(created_raw)
+                else:
+                    created_iso = datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds")
 
-                    fm = _parse_frontmatter(md_path)
-                    prompt_name = fm.get("prompt") or md_path.stem.removeprefix("summary_") or "default"
-                    cli_name = fm.get("cli") or str(state_data.get("cli") or "pi")
-                    model_val = fm.get("model")
-                    if model_val in {"", "default", None}:
-                        model_val = None
-
-                    created_raw = fm.get("created") or state_data.get("started_at") or ""
-                    if created_raw and " " in created_raw and "T" not in created_raw:
-                        created_iso = created_raw.replace(" ", "T")
-                    elif created_raw:
-                        created_iso = str(created_raw)
-                    else:
-                        created_iso = datetime.fromtimestamp(md_path.stat().st_mtime).isoformat(
-                            timespec="seconds"
-                        )
-
-                    task_id = f"import_{folder.name}_{prompt_name}"
-                    # Avoid primary key collision if re-importing
-                    if conn.execute("SELECT 1 FROM tasks WHERE task_id = ?", (task_id,)).fetchone():
-                        task_id = f"{task_id}_{uuid.uuid4().hex[:4]}"
-
-                    bvid = str(metadata.get("bvid") or fm.get("bvid") or "")
-                    part = int(metadata.get("part") or fm.get("part") or 1)
-                    url = str(metadata.get("base_url") or metadata.get("webpage_url") or fm.get("url") or "")
-                    title = str(metadata.get("title") or fm.get("title") or bvid or folder.name)
-                    author = str(metadata.get("author") or fm.get("author") or "")
-                    duration_str = str(metadata.get("duration_str") or fm.get("duration") or "")
+                bvid = str(metadata.get("bvid") or fm.get("bvid") or "")
+                try:
+                    part = max(1, int(metadata.get("part") or fm.get("part") or 1))
+                except (ValueError, TypeError):
+                    part = 1
+                try:
                     elapsed = float(state_data.get("elapsed_seconds") or 0.0)
-                    transcript_source = fm.get("transcript_source") or str(
-                        metadata.get("transcript_source") or ""
-                    )
+                except (ValueError, TypeError):
+                    elapsed = 0.0
 
-                    conn.execute(
-                        """
-                        INSERT INTO tasks (
-                            task_id, source, canonical_url, bvid, part, title, author, duration_str,
-                            cli, model, prompt, status, current_stage, progress_detail,
-                            task_dir, summary_path, created_at, started_at, updated_at, finished_at,
-                            elapsed_seconds, reuse_transcript, transcript_source
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SUCCEEDED', 'done', '已从本地笔记自动导入',
-                                  ?, ?, ?, ?, ?, ?, ?, 0, ?)
-                        """,
-                        (
-                            task_id,
-                            url or bvid,
-                            url,
-                            bvid,
-                            part,
-                            title,
-                            author,
-                            duration_str,
-                            cli_name,
-                            model_val,
-                            prompt_name,
-                            str(folder.resolve()),
-                            md_str,
-                            created_iso,
-                            created_iso,
-                            created_iso,
-                            created_iso,
-                            elapsed,
-                            transcript_source or None,
-                        ),
-                    )
-                    existing_paths.add(md_str)
-                    imported += 1
+                url = str(metadata.get("base_url") or metadata.get("webpage_url") or fm.get("url") or "")
+                title = str(metadata.get("title") or fm.get("title") or bvid or folder.name)
+                author = str(metadata.get("author") or fm.get("author") or "")
+                duration_str = str(metadata.get("duration_str") or fm.get("duration") or "")
+                transcript_source = fm.get("transcript_source") or str(
+                    metadata.get("transcript_source") or ""
+                )
+
+                pending_records.append(
+                    {
+                        "base_task_id": f"import_{folder.name}_{prompt_name}",
+                        "source": url or bvid,
+                        "canonical_url": url,
+                        "bvid": bvid,
+                        "part": part,
+                        "title": title,
+                        "author": author,
+                        "duration_str": duration_str,
+                        "cli": cli_name,
+                        "model": model_val,
+                        "prompt": prompt_name,
+                        "task_dir": folder_resolved,
+                        "summary_path": md_str,
+                        "created_iso": created_iso,
+                        "elapsed": elapsed,
+                        "transcript_source": transcript_source or None,
+                    }
+                )
+                existing_paths.add(md_str)
+
+        if not pending_records:
+            return 0
+
+        imported = 0
+        with self._lock, self._connect() as conn:
+            # Re-check existing paths & active dirs atomically before inserting
+            current_paths = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT summary_path FROM tasks WHERE summary_path IS NOT NULL"
+                ).fetchall()
+            }
+            current_active_dirs = {
+                str(Path(row[0]).resolve())
+                for row in conn.execute(
+                    f"SELECT task_dir FROM tasks WHERE task_dir IS NOT NULL AND status IN ({placeholders})",
+                    ACTIVE_STATUSES,
+                ).fetchall()
+                if row[0]
+            }
+            for rec in pending_records:
+                if rec["summary_path"] in current_paths or rec["task_dir"] in current_active_dirs:
+                    continue
+                task_id = rec["base_task_id"]
+                if conn.execute("SELECT 1 FROM tasks WHERE task_id = ?", (task_id,)).fetchone():
+                    task_id = f"{task_id}_{uuid.uuid4().hex[:4]}"
+                conn.execute(
+                    """
+                    INSERT INTO tasks (
+                        task_id, source, canonical_url, bvid, part, title, author, duration_str,
+                        cli, model, prompt, status, current_stage, progress_detail,
+                        task_dir, summary_path, created_at, started_at, updated_at, finished_at,
+                        elapsed_seconds, reuse_transcript, transcript_source
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SUCCEEDED', 'done', '已从本地笔记自动导入',
+                              ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                    """,
+                    (
+                        task_id,
+                        rec["source"],
+                        rec["canonical_url"],
+                        rec["bvid"],
+                        rec["part"],
+                        rec["title"],
+                        rec["author"],
+                        rec["duration_str"],
+                        rec["cli"],
+                        rec["model"],
+                        rec["prompt"],
+                        rec["task_dir"],
+                        rec["summary_path"],
+                        rec["created_iso"],
+                        rec["created_iso"],
+                        rec["created_iso"],
+                        rec["created_iso"],
+                        rec["elapsed"],
+                        rec["transcript_source"],
+                    ),
+                )
+                current_paths.add(rec["summary_path"])
+                imported += 1
 
         return imported

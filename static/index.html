@@ -4,9 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#0f172a" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <link rel="manifest" href="/manifest.json" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
+  <link rel="icon" type="image/png" href="/icon-192.png" />
   <title>Media Insight</title>
   <style>
     :root {
@@ -29,16 +32,16 @@
     }
     .layout {
       position: relative; display: grid; grid-template-columns: 1fr;
-      height: 100vh; overflow: hidden;
+      height: 100vh; height: 100dvh; overflow: hidden;
     }
     .layout.sidebar-pinned { grid-template-columns: 356px 1fr; }
     .main-shell {
-      display: flex; flex-direction: column; min-width: 0; height: 100vh; overflow: hidden;
+      display: flex; flex-direction: column; min-width: 0; height: 100vh; height: 100dvh; overflow: hidden;
     }
     header.top-bar {
-      position: relative; z-index: 20; height: 52px; flex-shrink: 0;
+      position: relative; z-index: 20; height: calc(52px + env(safe-area-inset-top)); flex-shrink: 0;
       display: flex; align-items: center; justify-content: space-between;
-      gap: 8px; padding: 0 14px;
+      gap: 8px; padding: env(safe-area-inset-top) 14px 0;
       background: rgba(15, 23, 42, 0.94); backdrop-filter: blur(10px);
       border-bottom: 1px solid var(--border);
     }
@@ -90,7 +93,7 @@
     .sidebar {
       position: relative; display: flex; flex-direction: column;
       border-right: 1px solid var(--border); background: var(--panel);
-      height: 100vh; min-width: 0; z-index: 25;
+      height: 100vh; height: 100dvh; min-width: 0; z-index: 25;
     }
     .sidebar-inner {
       display: flex; flex-direction: column; width: 100%; height: 100%;
@@ -100,7 +103,7 @@
     .layout.sidebar-pinned .sidebar-inner { overflow: visible; }
     .layout.sidebar-pinned .task-list { min-height: 0; }
     .layout:not(.sidebar-pinned) .sidebar {
-      position: fixed; top: 58px; left: 10px; bottom: 12px; height: auto;
+      position: fixed; top: calc(58px + env(safe-area-inset-top)); left: 10px; bottom: 12px; height: auto;
       width: 356px; max-width: calc(100vw - 24px); z-index: 32;
       border: 1px solid rgba(148, 163, 184, 0.24); border-radius: 12px;
       background: rgba(17, 24, 39, 0.96); backdrop-filter: blur(16px);
@@ -113,7 +116,7 @@
       box-shadow: 0 18px 48px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(56, 189, 248, 0.1);
     }
     .layout:not(.sidebar-pinned).sidebar-peek .sidebar::before {
-      content: ""; position: absolute; left: 0; top: -24px; width: 160px; height: 24px;
+      content: ""; position: absolute; left: 0; top: -12px; width: 160px; height: 12px;
     }
     .sidebar-top {
       display: none; align-items: center; gap: 8px; height: 52px; padding: 0 14px;
@@ -633,7 +636,7 @@
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
     .mmd-viewport {
-      flex: 1; overflow: hidden; position: relative; cursor: grab; user-select: none;
+      flex: 1; overflow: hidden; position: relative; cursor: grab; user-select: none; touch-action: none;
       background-color: #090f1c;
       background-image: radial-gradient(rgba(148, 163, 184, 0.16) 1px, transparent 1px);
       background-size: 22px 22px;
@@ -710,7 +713,8 @@
       .reader-pane { order: 2; overflow: visible; height: auto; flex: none; }
       .layout:not(.viewing-detail) .reader-pane { display: none; }
       .layout:not(.viewing-detail) ~ .fp-root { display: none !important; }
-      .fp-dock { right: 16px; bottom: calc(76px + env(safe-area-inset-bottom)); }
+      .fp-dock { right: 16px; bottom: calc(134px + env(safe-area-inset-bottom)); }
+      .md h1, .md h2, .md h3, .md h4 { scroll-margin-top: calc(64px + env(safe-area-inset-top)); }
       .desktop-only { display: none !important; }
       .task-list { overflow: visible; padding-bottom: 32px; }
       .detail-hdr { padding: 12px 14px; }
@@ -737,7 +741,7 @@
       .detail-hdr-inner { max-width: none; }
       .reader-wrap { display: flex; flex-direction: column; gap: 14px; }
       .reader-main { width: 100%; max-width: none; }
-      .fp-root { display: none !important; }
+      .fp-pill, .fp-card { display: none !important; }
       .fab-btn.fab-toc { display: inline-flex; }
       .toc-backdrop.open {
         display: block; position: fixed; inset: 0;
@@ -966,12 +970,30 @@
       statusFilter: "", query: "", config: { prompts: ["auto"], clis: ["pi"], default_cli: "pi", default_prompt: "auto" },
       pollTimer: null, showEvents: false, showToc: null, lastLandscape: isLandscape(),
       lastDetailKey: "", lastRenderedId: null, rerunTaskId: null,
-      detailTab: "report", biliAuth: null, qrPollTimer: null
+      detailTab: "report", biliAuth: null, qrPollTimer: null, qrSessionId: 0,
+      listSeq: 0, selectSeq: 0, eventsSeq: 0,
+      listAbort: null, selectAbort: null, eventsAbort: null,
+      lastVisibleRefreshAt: 0
     };
     const isTocOpen = () => (isLandscape() ? true : Boolean(state.showToc));
     const $ = (id) => document.getElementById(id);
-    const getToken = () => localStorage.getItem("bili_api_token") || "";
+    let memToken = "";
+    const getToken = () => {
+      try { return localStorage.getItem("bili_api_token") || memToken; } catch { return memToken; }
+    };
+    const setToken = (val) => {
+      memToken = val;
+      try { localStorage.setItem("bili_api_token", val); } catch {}
+    };
     const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+    function safeHttpUrl(raw) {
+      if (!raw) return "";
+      try {
+        const u = new URL(String(raw).trim());
+        if (u.protocol === "http:" || u.protocol === "https:") return u.href;
+      } catch {}
+      return "";
+    }
     let toastTimer = null;
     function toast(msg) {
       const el = $("toast"); el.textContent = msg; el.classList.add("show");
@@ -985,15 +1007,26 @@
       let res;
       try {
         res = await fetch(path, { ...opts, headers });
-      } catch {
+      } catch (fetchErr) {
+        if (fetchErr && fetchErr.name === "AbortError") {
+          const err = new Error("aborted");
+          err.isAbort = true;
+          throw err;
+        }
         const err = new Error("连接服务失败，请检查 Tailscale 或网络");
         err.isNetwork = true;
         throw err;
       }
       if (res.status === 401) {
-        $("tokenInput").value = token;
-        $("tokenModal").classList.add("open");
-        throw new Error("需要配置有效的访问令牌");
+        clearTimeout(state.pollTimer);
+        const modal = $("tokenModal");
+        if (modal && !modal.classList.contains("open")) {
+          $("tokenInput").value = token;
+          modal.classList.add("open");
+        }
+        const err = new Error("需要配置有效的访问令牌");
+        err.isAuth = true;
+        throw err;
       }
       if (!res.ok) {
         let detail = `请求失败 (${res.status})`;
@@ -1015,21 +1048,22 @@
       caution: ["⛔", "风险警示"]
     };
     function inlineMd(text) {
-      const codeSlots = [];
-      let s = esc(text).replace(/`([^`]+)`/g, (_, inner) => {
-        const idx = codeSlots.length;
-        codeSlots.push(`<code>${inner}</code>`);
-        return `\u0000CODE${idx}\u0000`;
-      });
+      const slots = [];
+      const stash = (html) => {
+        const idx = slots.length;
+        slots.push(html);
+        return `\u0000SLOT${idx}\u0000`;
+      };
+      let s = esc(text).replace(/`([^`]+)`/g, (_, inner) => stash(`<code>${inner}</code>`));
       s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, href) => {
-        const isTs = /^\d{1,2}:\d{2}(?::\d{2})?$/.test(label.trim()) && /[?&]t=\d+/.test(href);
+        const isTs = /^\d{1,2}:\d{2}(?::\d{2})?$/.test(label.trim()) && /(?:\?|&amp;)t=\d+/.test(href);
         const cls = isTs ? ' class="ts-chip"' : "";
-        return `<a${cls} href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+        return stash(`<a${cls} href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`);
       });
       s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
       s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");
       s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
-      s = s.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSlots[Number(idx)] || "");
+      s = s.replace(/\u0000SLOT(\d+)\u0000/g, (_, idx) => slots[Number(idx)] || "");
       return s;
     }
     function stripMd(text) {
@@ -1042,7 +1076,8 @@
       const out = []; const toc = []; let i = 0; let mermaidSeq = 0; let seenBlock = false;
       while (i < lines.length) {
         const line = lines[i];
-        const fenceMatch = /^```([^\s`]*)/.exec(line.trim());
+        const trimmedLine = line.trim();
+        const fenceMatch = /^```([^\s`]*)$/.exec(trimmedLine);
         if (fenceMatch && line.trimStart().startsWith("```")) {
           seenBlock = true;
           const lang = (fenceMatch[1] || "").toLowerCase();
@@ -1161,9 +1196,8 @@
     let mermaidLoaderPromise = null;
     function loadMermaid() {
       if (mermaidLoaderPromise) return mermaidLoaderPromise;
-      mermaidLoaderPromise = import("https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs")
-        .then((mod) => {
-          const m = mod.default || mod;
+      mermaidLoaderPromise = new Promise((resolve, reject) => {
+        const initAndResolve = (m) => {
           m.initialize({
             startOnLoad: false,
             theme: "base",
@@ -1206,12 +1240,34 @@
               .arrowheadPath { fill: #60a5fa !important; stroke: #60a5fa !important; }
             `
           });
-          return m;
-        })
-        .catch((err) => {
-          mermaidLoaderPromise = null;
-          throw err;
-        });
+          resolve(m);
+        };
+        if (window.mermaid) {
+          initAndResolve(window.mermaid);
+          return;
+        }
+        const script = document.createElement("script");
+        script.src = "/vendor/mermaid.min.js";
+        script.async = true;
+        const timer = setTimeout(() => {
+          script.remove();
+          reject(new Error("Mermaid 加载超时"));
+        }, 12000);
+        script.onload = () => {
+          clearTimeout(timer);
+          if (window.mermaid) initAndResolve(window.mermaid);
+          else reject(new Error("Mermaid 全局对象缺失"));
+        };
+        script.onerror = () => {
+          clearTimeout(timer);
+          script.remove();
+          reject(new Error("Mermaid 脚本加载失败"));
+        };
+        document.head.appendChild(script);
+      }).catch((err) => {
+        mermaidLoaderPromise = null;
+        throw err;
+      });
       return mermaidLoaderPromise;
     }
     const mmdView = { scale: 1, x: 0, y: 0, dragging: false, startX: 0, startY: 0, baseX: 0, baseY: 0, rawSvg: "" };
@@ -1240,7 +1296,37 @@
       const canvas = $("mmdCanvas");
       if (!canvas) return;
       mmdView.rawSvg = svgEl.outerHTML;
-      canvas.innerHTML = mmdView.rawSvg;
+      // Rewrite SVG IDs on the lightbox clone so marker/style IDs never collide with inline diagrams
+      const clone = svgEl.cloneNode(true);
+      const idMap = new Map();
+      const suffix = `-lb-${Date.now().toString(36)}`;
+      clone.querySelectorAll("[id]").forEach((el) => {
+        const oldId = el.getAttribute("id");
+        if (oldId) {
+          const nextId = `${oldId}${suffix}`;
+          idMap.set(oldId, nextId);
+          el.setAttribute("id", nextId);
+        }
+      });
+      if (clone.getAttribute("id")) {
+        const oldRoot = clone.getAttribute("id");
+        const nextRoot = `${oldRoot}${suffix}`;
+        idMap.set(oldRoot, nextRoot);
+        clone.setAttribute("id", nextRoot);
+      }
+      if (idMap.size) {
+        let html = clone.outerHTML;
+        for (const [oldId, nextId] of idMap.entries()) {
+          const escaped = oldId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          html = html
+            .replace(new RegExp(`url\\(#${escaped}\\)`, "g"), `url(#${nextId})`)
+            .replace(new RegExp(`#${escaped}\\b`, "g"), `#${nextId}`);
+        }
+        canvas.innerHTML = html;
+      } else {
+        canvas.innerHTML = "";
+        canvas.appendChild(clone);
+      }
       mmdView.scale = 1; mmdView.x = 0; mmdView.y = 0;
       applyMmdTransform();
       $("mermaidModal").classList.add("open");
@@ -1386,15 +1472,16 @@
     function renderInsightOverview(insight) {
       if (!insight) return "";
       const sc = insight.value_score;
+      const hasScore = sc !== null && sc !== undefined && sc !== "";
       const scCls = sc >= 8 ? "high" : (sc <= 5 ? "low" : "");
-      const hasBadges = Boolean(insight.content_style || sc || insight.watch_recommendation);
+      const hasBadges = Boolean(insight.content_style || hasScore || insight.watch_recommendation);
       if (!hasBadges && !insight.value_verdict) return "";
       return `
         <section class="intel-card">
           ${hasBadges ? `
             <div class="intel-head">
               ${insight.content_style ? `<span class="badge st-run">${esc(insight.content_style)}</span>` : ""}
-              ${sc ? `<span class="score-pill ${scCls}">AI 价值 ${esc(sc)}/10</span>` : ""}
+              ${hasScore ? `<span class="score-pill ${scCls}">AI 价值 ${esc(sc)}/10</span>` : ""}
               ${insight.watch_recommendation ? `<span class="badge st-ok">${esc(insight.watch_recommendation)}</span>` : ""}
             </div>` : ""}
           ${insight.value_verdict ? `<div class="intel-verdict">${esc(insight.value_verdict)}</div>` : ""}
@@ -1451,11 +1538,12 @@
             <div style="font-size:11.5px;color:var(--muted);margin-top:3px;">${esc((w.published_at || "").slice(0, 10))}${w.series ? ` · ${esc(w.series)}` : ""}</div>
           </div>`).join("")}` : "";
 
+      const safeCreatorUrl = safeHttpUrl(creator.profile_url);
       const creatorHtml = (creator.name || works.length) ? `
         <div class="ctx-section">
           <h3>UP 主档案与近期投稿</h3>
           <div class="stat-row" style="margin-bottom:8px;">
-            <span>${creator.profile_url ? `<a href="${esc(creator.profile_url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);text-decoration:none;font-weight:600;">${esc(creator.name || "")} ↗</a>` : `<b>${esc(creator.name || "")}</b>`}</span>
+            <span>${safeCreatorUrl ? `<a href="${esc(safeCreatorUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);text-decoration:none;font-weight:600;">${esc(creator.name || "")} ↗</a>` : `<b>${esc(creator.name || "")}</b>`}</span>
             ${creator.verified_info ? `<span class="badge st-pink">${esc(creator.verified_info)}</span>` : ""}
             ${creator.followers != null ? `<span>粉丝 <b>${esc(fmtNum(creator.followers))}</b></span>` : ""}
             ${creator.total_works != null ? `<span>投稿 <b>${esc(fmtNum(creator.total_works))}</b></span>` : ""}
@@ -1466,14 +1554,26 @@
           ${worksHtml}
         </div>` : "";
 
+      const LINK_KIND_LABELS = {
+        commercial_or_affiliate: "商业/推广",
+        code_or_project: "代码/项目",
+        social_or_doc: "资料/主页",
+        external: "外链"
+      };
       const linksHtml = links.length ? `
         <div class="ctx-section">
           <h3>提取外链与商业信号 (${links.length})</h3>
-          ${links.map((l) => `
+          ${links.map((l) => {
+            const safeUrl = safeHttpUrl(l.url);
+            const kindLbl = LINK_KIND_LABELS[l.kind] || l.kind || "外链";
+            return `
             <div class="work-item" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <span class="badge ${l.kind === "commercial_or_affiliate" ? "st-warn" : (l.kind === "code_or_project" ? "st-ok" : "st-muted")}">${esc(l.kind)}</span>
-              <a href="${esc(l.url)}" target="_blank" rel="noopener noreferrer" style="word-break:break-all;font-size:12.5px;">${esc(l.url)}</a>
-            </div>`).join("")}
+              <span class="badge ${l.kind === "commercial_or_affiliate" ? "st-warn" : (l.kind === "code_or_project" ? "st-ok" : "st-muted")}">${esc(kindLbl)}</span>
+              ${safeUrl
+                ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" style="word-break:break-all;font-size:12.5px;">${esc(l.url)}</a>`
+                : `<span style="word-break:break-all;font-size:12.5px;color:var(--muted);">${esc(l.url || "")}</span>`}
+            </div>`;
+          }).join("")}
         </div>` : "";
 
       const renderCmt = (c, isPinned) => `
@@ -1507,20 +1607,34 @@
 
       return `${statsHtml}${creatorHtml}${linksHtml}${commentsHtml}${ocrHtml}`;
     }
+    function patchListElapsed() {
+      const box = $("taskList");
+      if (!box) return;
+      for (const t of state.tasks) {
+        const el = box.querySelector(`[data-elapsed-id="${CSS.escape(t.task_id)}"]`);
+        if (el) {
+          el.textContent = t.elapsed_seconds ? `${Math.round(t.elapsed_seconds)}s` : "";
+        }
+      }
+    }
     function renderList() {
       const box = $("taskList");
       const listKey = state.selectedId + "|" + state.tasks.map((t) =>
-        `${t.task_id}:${t.status}:${t.archived ? 1 : 0}:${t.title || ""}:${t.progress_detail || ""}:${Math.round(t.elapsed_seconds || 0)}:${t.insight_summary?.value_score || ""}:${t.insight_summary?.content_style || ""}:${t.transcript_source || ""}`
+        `${t.task_id}:${t.status}:${t.archived ? 1 : 0}:${t.title || ""}:${t.progress_detail || ""}:${t.elapsed_seconds ? 1 : 0}:${t.insight_summary?.value_score ?? ""}:${t.insight_summary?.content_style || ""}:${t.transcript_source || ""}`
       ).join(",");
-      if (listKey === state.lastListKey) return;
+      if (listKey === state.lastListKey) {
+        patchListElapsed();
+        return;
+      }
       state.lastListKey = listKey;
       const prevScroll = box.scrollTop;
       if (!state.tasks.length) { box.innerHTML = '<div class="empty">暂无匹配任务</div>'; return; }
       box.innerHTML = state.tasks.map((t) => {
         const ins = t.insight_summary;
         const shortStyle = ins?.content_style ? shortContentStyle(ins.content_style) : "";
+        const hasScore = ins && ins.value_score !== null && ins.value_score !== undefined && ins.value_score !== "";
         const insBadges = ins ? `
-          ${ins.value_score ? `<span class="badge st-run">★ ${esc(ins.value_score)}/10</span>` : ""}
+          ${hasScore ? `<span class="badge st-run">★ ${esc(ins.value_score)}/10</span>` : ""}
           ${shortStyle ? `<span class="badge st-style" title="${esc(ins.content_style)}">${esc(shortStyle)}</span>` : ""}
         ` : "";
         const isRunning = ACTIVE_SET.has(t.status);
@@ -1529,7 +1643,9 @@
           t.author ? `<span>${esc(t.author)}</span>` : "",
           !ins ? `<span>${esc(t.prompt)} · ${esc(t.cli)}</span>` : ""
         ].filter(Boolean).join("");
-        const elapsedRight = t.elapsed_seconds ? `<span style="margin-left:auto;">${Math.round(t.elapsed_seconds)}s</span>` : "";
+        const elapsedRight = t.elapsed_seconds
+          ? `<span data-elapsed-id="${esc(t.task_id)}" style="margin-left:auto;">${Math.round(t.elapsed_seconds)}s</span>`
+          : "";
         const subMetaRow = (metaLeft || elapsedRight)
           ? `<div class="task-meta" style="margin-top:5px;">${metaLeft}${elapsedRight}</div>` : "";
         const statusLabel = (STATUS_MAP[t.status] && STATUS_MAP[t.status][0]) || t.status;
@@ -1563,6 +1679,7 @@
     }
     const isMobileView = () => window.innerWidth <= 860;
     function setViewingDetail(on) {
+      if (!on) closeFloatingPlayer();
       if (isMobileView()) {
         if (on && !document.body.classList.contains("viewing-detail")) {
           state.listScrollY = window.scrollY;
@@ -1619,17 +1736,17 @@
       if (root) root.classList.remove("expanded");
       if (stage) stage.innerHTML = "";
     }
-    function openFloatingPlayer(task, startSec = 0) {
+    function openFloatingPlayer(task, startSec = 0, partOverride = null) {
       if (!task || !task.bvid) return;
       fpState.task = task;
       fpState.expanded = true;
       const root = $("floatingPlayerRoot"); const stage = $("fpStage");
       const statusEl = $("fpStatus"); const extLink = $("fpExtLink");
       if (root) { root.classList.add("active", "has-video", "expanded"); }
-      const p = Number(task.part || 1);
+      const p = Math.max(1, parseInt(partOverride || task.part, 10) || 1);
       const sec = Math.max(0, Math.floor(startSec || 0));
       const src = `https://player.bilibili.com/player.html?bvid=${encodeURIComponent(task.bvid)}&p=${p}&t=${sec}&high_quality=1&danmaku=0&autoplay=1&_ts=${Date.now()}`;
-      if (stage) stage.innerHTML = `<iframe src="${src}" allowfullscreen="true" scrolling="no" allow="autoplay; fullscreen; picture-in-picture"></iframe>`;
+      if (stage) stage.innerHTML = `<iframe src="${src}" referrerpolicy="no-referrer" allowfullscreen="true" scrolling="no" allow="autoplay; fullscreen; picture-in-picture"></iframe>`;
       if (statusEl) statusEl.textContent = sec > 0 ? `已定位 ${fmtSec(sec)}` : "正在播放";
       if (extLink) {
         const base = `https://www.bilibili.com/video/${encodeURIComponent(task.bvid)}`;
@@ -1640,6 +1757,8 @@
       }
       requestAnimationFrame(applyFloatingPlayerPos);
     }
+    let scrollRafPending = false;
+    let activeTocUpdater = null;
     function updateScrollTopBtn() {
       const btn = $("btnScrollTop");
       if (!btn) return;
@@ -1655,6 +1774,15 @@
         const pct = maxScroll > 0 ? Math.max(0, Math.min(1, y / maxScroll)) : 0;
         arc.style.strokeDashoffset = String((125.66 * (1 - pct)).toFixed(2));
       }
+    }
+    function scheduleScrollSync() {
+      if (scrollRafPending) return;
+      scrollRafPending = true;
+      requestAnimationFrame(() => {
+        scrollRafPending = false;
+        updateScrollTopBtn();
+        if (activeTocUpdater) activeTocUpdater();
+      });
     }
     function syncFloatingPlayer(task) {
       const root = $("floatingPlayerRoot");
@@ -1687,7 +1815,7 @@
         const rawPos = localStorage.getItem("mi_player_pos");
         if (rawPos) {
           const p = JSON.parse(rawPos);
-          if (p && typeof p.x === "number" && typeof p.y === "number") fpState.pos = p;
+          if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) fpState.pos = { x: p.x, y: p.y };
         }
       } catch {}
       const pill = $("fpDockPill");
@@ -1704,7 +1832,7 @@
           else if (bodyEl) bodyEl.scrollTo({ top: 0, behavior: "smooth" });
         };
       }
-      window.addEventListener("scroll", updateScrollTopBtn, { passive: true });
+      window.addEventListener("scroll", scheduleScrollSync, { passive: true });
       if (sizeBtn) sizeBtn.onclick = () => setFloatingPlayerSize(!fpState.large);
       if (closeBtn) closeBtn.onclick = () => closeFloatingPlayer();
       if (dragBar && card) {
@@ -1744,11 +1872,32 @@
         });
       }
     })();
+    function patchActiveDetailInPlace(task) {
+      const elapsedEl = $("activeElapsedLabel");
+      if (elapsedEl) {
+        const stLabel = (STATUS_MAP[task.status] && STATUS_MAP[task.status][0]) || task.status;
+        const elapsedSec = Math.round(task.elapsed_seconds || 0);
+        elapsedEl.textContent = `${stLabel}${elapsedSec > 0 ? `（累计耗时 ${elapsedSec}s）` : ""}`;
+      }
+      const evBox = $("activeEventsBox");
+      if (evBox && state.selectedEvents.length) {
+        const evSig = `${state.selectedEvents.length}:${state.selectedEvents[state.selectedEvents.length - 1]?.ts || ""}`;
+        if (evBox.dataset.evSig !== evSig) {
+          const nearBottom = evBox.scrollHeight - evBox.scrollTop - evBox.clientHeight < 48;
+          evBox.dataset.evSig = evSig;
+          evBox.innerHTML = state.selectedEvents.map((e) =>
+            `<div class="ev-line">[${esc((e.ts || "").slice(11, 19))}] ${esc(e.stage || "")} · ${esc(e.detail || e.event_type || "")}</div>`
+          ).join("");
+          if (nearBottom) evBox.scrollTop = evBox.scrollHeight;
+        }
+      }
+    }
     function renderDetail(force = false) {
       const pane = $("readerPane");
       const task = state.tasks.find((t) => t.task_id === state.selectedId);
       if (!task) {
         state.lastDetailKey = ""; state.lastRenderedId = null;
+        activeTocUpdater = null;
         syncFloatingPlayer(null);
         pane.innerHTML = '<div class="empty">在左侧提交视频或选择任意历史任务查看总结</div>';
         return;
@@ -1756,21 +1905,25 @@
       const isActive = ACTIVE_SET.has(task.status);
       const hasResult = Boolean(state.selectedResult && state.selectedResult.task.task_id === task.task_id);
       if (state.lastRenderedId !== task.task_id) { state.detailTab = "report"; }
-      const evLast = state.selectedEvents.length ? (state.selectedEvents[state.selectedEvents.length - 1].ts || "") : "";
+      const hasActiveEvents = isActive && !hasResult && state.selectedEvents.length > 0;
       const detailKey = [
         task.task_id, task.status, task.archived ? "a1" : "a0", task.title || "", task.summary_path || "",
         task.transcript_source || "",
         hasResult ? "1" : "0", state.detailTab,
-        isActive ? `${task.progress_detail || ""}:${Math.round(task.elapsed_seconds || 0)}:${state.selectedEvents.length}:${evLast}` : (task.error_message || "")
+        isActive ? (hasActiveEvents ? "ev1" : "ev0") : (task.error_message || "")
       ].join("|");
-      if (!force && detailKey === state.lastDetailKey) return;
+      if (!force && detailKey === state.lastDetailKey) {
+        if (isActive && !hasResult) patchActiveDetailInPlace(task);
+        return;
+      }
 
       const prevBody = pane.querySelector(".detail-body");
       const sameTask = state.lastRenderedId === task.task_id;
       const savedScroll = sameTask ? (isMobileView() ? window.scrollY : (prevBody ? prevBody.scrollTop : 0)) : 0;
       state.lastDetailKey = detailKey; state.lastRenderedId = task.task_id;
 
-      const videoLink = task.canonical_url ? `<a href="${esc(task.canonical_url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);font-size:12px;">打开原视频 ↗</a>` : "";
+      const safeCanonicalUrl = safeHttpUrl(task.canonical_url);
+      const videoLink = safeCanonicalUrl ? `<a href="${esc(safeCanonicalUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);font-size:12px;">打开原视频 ↗</a>` : "";
       let bodyHtml = ""; let toc = []; let tabsHtml = "";
       if (hasResult) {
         const resInsight = state.selectedResult.insight || null;
@@ -1796,7 +1949,7 @@
       } else if (isActive) {
         const stLabel = (STATUS_MAP[task.status] && STATUS_MAP[task.status][0]) || task.status;
         const elapsedSec = Math.round(task.elapsed_seconds || 0);
-        bodyHtml = `<div class="empty" style="padding:20px 16px 8px;">${badgeHtml(task.status)}<p style="margin:10px 0 0;">${esc(stLabel)}${elapsedSec > 0 ? `（累计耗时 ${elapsedSec}s）` : ""}</p></div>`;
+        bodyHtml = `<div class="empty" style="padding:20px 16px 8px;">${badgeHtml(task.status)}<p id="activeElapsedLabel" style="margin:10px 0 0;">${esc(stLabel)}${elapsedSec > 0 ? `（累计耗时 ${elapsedSec}s）` : ""}</p></div>`;
       } else if (task.error_message) {
         bodyHtml = `<div class="empty">${badgeHtml(task.status)}<p style="color:#fca5a5;margin-top:10px;">${esc(task.error_code || "ERROR")}: ${esc(task.error_message)}</p></div>`;
       } else {
@@ -1828,8 +1981,11 @@
             </svg>
           </button>
         </aside>`;
-      const evHtml = (isActive && !hasResult && state.selectedEvents.length)
-        ? `<div class="events-box">${state.selectedEvents.map((e) => `<div class="ev-line">[${esc((e.ts || "").slice(11, 19))}] ${esc(e.stage || "")} · ${esc(e.detail || e.event_type || "")}</div>`).join("")}</div>` : "";
+      const evSig = state.selectedEvents.length
+        ? `${state.selectedEvents.length}:${state.selectedEvents[state.selectedEvents.length - 1]?.ts || ""}`
+        : "";
+      const evHtml = hasActiveEvents
+        ? `<div class="events-box" id="activeEventsBox" data-ev-sig="${esc(evSig)}">${state.selectedEvents.map((e) => `<div class="ev-line">[${esc((e.ts || "").slice(11, 19))}] ${esc(e.stage || "")} · ${esc(e.detail || e.event_type || "")}</div>`).join("")}</div>` : "";
       const tocFabHtml = toc.length ? `
         <button class="fab-btn fab-toc" id="tocFab" aria-label="打开目录" title="目录">
           <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
@@ -1881,14 +2037,14 @@
           </div>
         </div>${fabHtml}`;
       const bodyEl = $("detailBody");
-      const evBox = pane.querySelector(".events-box");
+      const evBox = $("activeEventsBox");
       if (evBox) evBox.scrollTop = evBox.scrollHeight;
       if (savedScroll > 0) {
         if (isMobileView()) window.scrollTo(0, savedScroll);
         else if (bodyEl) bodyEl.scrollTop = savedScroll;
       }
       const on = (id, fn) => { const el = $(id); if (el) el.onclick = fn; };
-      hydrateRichBlocks(pane);
+      hydrateRichBlocks(pane).then(() => { if (activeTocUpdater) activeTocUpdater(); });
       pane.querySelectorAll(".detail-tab").forEach((btn) => {
         btn.onclick = () => {
           const next = btn.dataset.tab || "report";
@@ -1905,12 +2061,15 @@
             if (!a) return;
             try {
               const u = new URL(a.href);
+              const host = u.hostname.toLowerCase();
+              const isBili = host === "bilibili.com" || host.endsWith(".bilibili.com");
               const tParam = u.searchParams.get("t");
-              if (u.hostname.includes("bilibili.com") && u.pathname.includes(task.bvid) && tParam !== null) {
+              const pParam = u.searchParams.get("p");
+              if (isBili && u.pathname.includes(task.bvid) && tParam !== null) {
                 const sec = parseInt(tParam, 10);
                 if (!Number.isNaN(sec)) {
                   ev.preventDefault();
-                  openFloatingPlayer(task, sec);
+                  openFloatingPlayer(task, sec, pParam);
                 }
               }
             } catch {}
@@ -1923,11 +2082,7 @@
       on("btnCloseDrawer", () => { state.showToc = false; syncTocUi(); });
       on("btnTocCollapse", () => setTocCollapsed(true));
       on("btnTocExpand", () => setTocCollapsed(false));
-      if (bodyEl) {
-        bodyEl.addEventListener("scroll", updateScrollTopBtn, { passive: true });
-      }
-      updateScrollTopBtn();
-      window.onscroll = null;
+      activeTocUpdater = null;
       if (toc.length && bodyEl) {
         const tocLinks = Array.from(pane.querySelectorAll(".toc-item"));
         const headings = toc.map((h) => document.getElementById(h.id)).filter(Boolean);
@@ -1940,16 +2095,27 @@
           };
         });
         const updateActiveToc = () => {
-          const top = isMobileView() ? 48 : bodyEl.getBoundingClientRect().top + 36;
-          let activeId = headings[0]?.id || "";
-          for (const h of headings) {
-            if (h.getBoundingClientRect().top <= top) activeId = h.id; else break;
+          if (!headings.length) return;
+          const mob = isMobileView();
+          const atBottom = mob
+            ? (window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 24)
+            : (bodyEl.scrollTop + bodyEl.clientHeight >= bodyEl.scrollHeight - 24);
+          let activeId = atBottom ? headings[headings.length - 1].id : (headings[0]?.id || "");
+          if (!atBottom) {
+            const top = mob ? 72 : bodyEl.getBoundingClientRect().top + 36;
+            for (const h of headings) {
+              if (h.getBoundingClientRect().top <= top) activeId = h.id; else break;
+            }
           }
           tocLinks.forEach((x) => x.classList.toggle("active", x.dataset.target === activeId));
         };
-        bodyEl.onscroll = updateActiveToc;
-        window.onscroll = updateActiveToc;
+        activeTocUpdater = updateActiveToc;
+        updateActiveToc();
       }
+      if (bodyEl) {
+        bodyEl.addEventListener("scroll", scheduleScrollSync, { passive: true });
+      }
+      updateScrollTopBtn();
       on("btnRerun", () => {
         state.rerunTaskId = task.task_id;
         $("rerunCli").value = task.cli;
@@ -1961,34 +2127,56 @@
         $("eventsModalMeta").innerHTML = badgeHtml(task.status);
         $("eventsModalBody").innerHTML = '<div class="empty" style="padding:24px 0;">加载中...</div>';
         $("eventsModal").classList.add("open");
-        await fetchEvents(task.task_id);
-        renderEventsModal(task);
+        const ok = await fetchEvents(task.task_id);
+        renderEventsModal(task, ok);
       });
-      on("btnCancel", async () => { await api(`/api/tasks/${encodeURIComponent(task.task_id)}/cancel`, { method: "POST" }); toast("已发送中止请求"); refreshAll(); });
-      on("btnArchive", async () => {
+      const bindAction = (btnId, handler) => {
+        const el = $(btnId);
+        if (!el) return;
+        el.onclick = async () => {
+          if (el.disabled) return;
+          el.disabled = true;
+          try { await handler(); }
+          catch (e) { if (!e.isAbort) toast(e.message || "操作失败"); }
+          finally { if (el.isConnected) el.disabled = false; }
+        };
+      };
+      bindAction("btnCancel", async () => {
+        await api(`/api/tasks/${encodeURIComponent(task.task_id)}/cancel`, { method: "POST" });
+        toast("已发送中止请求");
+        await refreshAll();
+      });
+      bindAction("btnArchive", async () => {
         await api(`/api/tasks/${encodeURIComponent(task.task_id)}/archive`, { method: "POST" });
         state.selectedId = null; state.selectedResult = null; setViewingDetail(false);
-        toast("已归档，可在「已归档」中找回"); refreshAll();
+        toast("已归档，可在「已归档」中找回");
+        await refreshAll();
       });
-      on("btnUnarchive", async () => {
+      bindAction("btnUnarchive", async () => {
         await api(`/api/tasks/${encodeURIComponent(task.task_id)}/unarchive`, { method: "POST" });
         state.selectedId = null; state.selectedResult = null; setViewingDetail(false);
-        toast("已取消归档，恢复至主列表"); refreshAll();
+        toast("已取消归档，恢复至主列表");
+        await refreshAll();
       });
-      on("btnDelete", async () => {
+      bindAction("btnDelete", async () => {
         const msg = task.status === "SUCCEEDED"
           ? "将彻底删除该记录及本地笔记目录，无法恢复，确认？"
           : "确认删除这条任务记录？";
         if (!confirm(msg)) return;
         await api(`/api/tasks/${encodeURIComponent(task.task_id)}`, { method: "DELETE" });
         state.selectedId = null; state.selectedResult = null; setViewingDetail(false);
-        toast(task.status === "SUCCEEDED" ? "已彻底删除记录与本地笔记" : "已删除任务记录"); refreshAll();
+        toast(task.status === "SUCCEEDED" ? "已彻底删除记录与本地笔记" : "已删除任务记录");
+        await refreshAll();
       });
     }
-    function renderEventsModal(task) {
+    function renderEventsModal(task, loadedOk = true) {
       if (!state.showEvents) return;
       if (task) $("eventsModalMeta").innerHTML = badgeHtml(task.status);
       const box = $("eventsModalBody");
+      if (!loadedOk) {
+        box.innerHTML = '<div class="empty" style="padding:28px 0;color:#fca5a5;">日志加载失败，请稍后重试</div>';
+        return;
+      }
       if (!state.selectedEvents.length) {
         box.innerHTML = '<div class="empty" style="padding:28px 0;">暂无执行日志</div>';
         return;
@@ -2004,9 +2192,26 @@
       $("eventsModal").classList.remove("open");
     }
     async function fetchEvents(id) {
-      try { const d = await api(`/api/tasks/${encodeURIComponent(id)}/events?tail=120`); state.selectedEvents = d.events || []; } catch { state.selectedEvents = []; }
+      if (state.eventsAbort) state.eventsAbort.abort();
+      const ac = new AbortController();
+      state.eventsAbort = ac;
+      const seq = ++state.eventsSeq;
+      try {
+        const d = await api(`/api/tasks/${encodeURIComponent(id)}/events?tail=120`, { signal: ac.signal });
+        if (seq !== state.eventsSeq || state.selectedId !== id) return true;
+        state.selectedEvents = d.events || [];
+        return true;
+      } catch (e) {
+        if (e.isAbort) return true;
+        if (seq === state.eventsSeq && state.selectedId === id) state.selectedEvents = [];
+        return false;
+      }
     }
     async function selectTask(id, openMobile = false) {
+      if (state.selectAbort) state.selectAbort.abort();
+      const ac = new AbortController();
+      state.selectAbort = ac;
+      const seq = ++state.selectSeq;
       state.selectedId = id; state.selectedResult = null; state.selectedEvents = [];
       if (openMobile) {
         setViewingDetail(true);
@@ -2018,39 +2223,66 @@
       const task = state.tasks.find((t) => t.task_id === id);
       if (!task) return;
       if (task.summary_path) {
-        try { state.selectedResult = await api(`/api/tasks/${encodeURIComponent(id)}/result`); } catch (e) { toast(e.message); }
+        try {
+          const res = await api(`/api/tasks/${encodeURIComponent(id)}/result`, { signal: ac.signal });
+          if (seq !== state.selectSeq || state.selectedId !== id) return;
+          state.selectedResult = res;
+        } catch (e) {
+          if (e.isAbort) return;
+          toast(e.message);
+        }
       }
+      if (seq !== state.selectSeq || state.selectedId !== id) return;
       if (state.showEvents || ACTIVE_SET.has(task.status)) await fetchEvents(id);
+      if (seq !== state.selectSeq || state.selectedId !== id) return;
       renderDetail();
     }
     async function refreshAll(silent = false) {
       if (silent && document.hidden) return;
+      if (state.listAbort) state.listAbort.abort();
+      const ac = new AbortController();
+      state.listAbort = ac;
+      const seq = ++state.listSeq;
       const qs = new URLSearchParams({ limit: "200" });
       if (state.query) qs.set("q", state.query);
       if (state.statusFilter) qs.set("status", state.statusFilter);
+      let authBlocked = false;
       try {
-        const data = await api(`/api/tasks?${qs.toString()}`);
+        const data = await api(`/api/tasks?${qs.toString()}`, { signal: ac.signal });
+        if (seq !== state.listSeq) return;
         state.pollFailures = 0;
         state.tasks = data.items || [];
         renderList();
-        const cur = state.tasks.find((t) => t.task_id === state.selectedId);
+        const curId = state.selectedId;
+        const cur = state.tasks.find((t) => t.task_id === curId);
         if (cur) {
           if (cur.summary_path && (!state.selectedResult || state.selectedResult.task.task_id !== cur.task_id)) {
-            state.selectedResult = await api(`/api/tasks/${encodeURIComponent(cur.task_id)}/result`);
+            const res = await api(`/api/tasks/${encodeURIComponent(cur.task_id)}/result`, { signal: ac.signal });
+            if (seq !== state.listSeq || state.selectedId !== curId) return;
+            state.selectedResult = res;
           }
           if (state.showEvents || ACTIVE_SET.has(cur.status)) {
-            await fetchEvents(cur.task_id);
-            if (state.showEvents) renderEventsModal(cur);
+            const evOk = await fetchEvents(cur.task_id);
+            if (seq !== state.listSeq || state.selectedId !== curId) return;
+            if (state.showEvents) renderEventsModal(cur, evOk);
           }
+          renderDetail();
+        } else if (curId) {
           renderDetail();
         }
       } catch (e) {
-        state.pollFailures = (state.pollFailures || 0) + 1;
-        if (!silent || (!e.isNetwork) || state.pollFailures === 3) {
-          toast(e.message);
+        if (e.isAbort) return;
+        if (e.isAuth) {
+          authBlocked = true;
+          if (!silent) toast(e.message);
+        } else {
+          state.pollFailures = (state.pollFailures || 0) + 1;
+          if (!silent || (!e.isNetwork) || state.pollFailures === 3) {
+            toast(e.message);
+          }
         }
       }
-      schedulePoll();
+      if (!authBlocked) schedulePoll();
     }
     function schedulePoll() {
       clearTimeout(state.pollTimer);
@@ -2062,7 +2294,14 @@
       if (document.hidden) {
         clearTimeout(state.pollTimer);
       } else {
-        refreshAll(true);
+        const now = Date.now();
+        if (now - state.lastVisibleRefreshAt > 1500) {
+          state.lastVisibleRefreshAt = now;
+          refreshAll(true);
+          refreshBiliAuthStatus();
+        } else {
+          schedulePoll();
+        }
       }
     });
     async function handleIncomingShare() {
@@ -2096,7 +2335,8 @@
       return true;
     }
     function stopBiliQrPoll() {
-      if (state.qrPollTimer) { clearInterval(state.qrPollTimer); state.qrPollTimer = null; }
+      state.qrSessionId += 1;
+      if (state.qrPollTimer) { clearTimeout(state.qrPollTimer); state.qrPollTimer = null; }
     }
     async function refreshBiliAuthStatus() {
       try {
@@ -2129,44 +2369,77 @@
     }
     async function startBiliQrLogin() {
       stopBiliQrPoll();
+      const sessionId = ++state.qrSessionId;
       const box = $("biliQrBox"); const img = $("biliQrImg"); const hint = $("biliQrHint");
       const btn = $("btnBiliGenQr");
       btn.disabled = true;
       try {
         const data = await api("/api/auth/bilibili/qr", { method: "POST" });
+        if (sessionId !== state.qrSessionId || !$("biliAuthModal").classList.contains("open")) return;
         img.src = data.qr_svg;
         hint.textContent = "请使用手机 B 站 App 扫描二维码";
         box.style.display = "flex";
         const key = data.qrcode_key;
-        state.qrPollTimer = setInterval(async () => {
+        const startedAt = Date.now();
+        let consecutiveErrors = 0;
+
+        const pollOnce = async () => {
+          if (sessionId !== state.qrSessionId || !$("biliAuthModal").classList.contains("open")) return;
+          if (Date.now() - startedAt > 180000) {
+            stopBiliQrPoll();
+            hint.textContent = "二维码已过期，请点击上方按钮重新生成";
+            return;
+          }
+          if (document.hidden) {
+            state.qrPollTimer = setTimeout(pollOnce, 2500);
+            return;
+          }
           try {
             const p = await api(`/api/auth/bilibili/qr/poll?qrcode_key=${encodeURIComponent(key)}`);
+            if (sessionId !== state.qrSessionId) return;
+            consecutiveErrors = 0;
             hint.textContent = p.message || "";
             if (p.state === "confirmed") {
               stopBiliQrPoll();
               toast(p.message || "B 站扫码登录成功");
               box.style.display = "none";
               await refreshBiliAuthStatus();
-            } else if (p.state === "expired" || p.state === "error") {
+              return;
+            }
+            if (p.state === "expired" || p.state === "error") {
               stopBiliQrPoll();
+              return;
             }
           } catch (err) {
+            if (sessionId !== state.qrSessionId) return;
+            consecutiveErrors += 1;
             hint.textContent = `轮询异常：${err.message}`;
+            if (err.isAuth || consecutiveErrors >= 5) {
+              stopBiliQrPoll();
+              return;
+            }
           }
-        }, 2000);
+          if (sessionId === state.qrSessionId) {
+            state.qrPollTimer = setTimeout(pollOnce, 2000);
+          }
+        };
+        state.qrPollTimer = setTimeout(pollOnce, 2000);
       } catch (e) {
         toast(e.message);
       } finally {
         btn.disabled = false;
       }
     }
+    async function reloadAppData() {
+      try { state.config = await api("/api/config"); populateSelects(); } catch (e) { if (!e.isAbort) toast(e.message); }
+      refreshBiliAuthStatus();
+      await refreshAll();
+    }
     async function init() {
       if ("serviceWorker" in navigator) {
         navigator.serviceWorker.register("/sw.js").catch(() => {});
       }
-      try { state.config = await api("/api/config"); populateSelects(); } catch (e) { toast(e.message); }
-      refreshBiliAuthStatus();
-      await refreshAll();
+      await reloadAppData();
       const handled = await handleIncomingShare();
       if (!handled && !state.selectedId && state.tasks.length && window.innerWidth > 860) selectTask(state.tasks[0].task_id, false);
     }
@@ -2212,7 +2485,9 @@
       $("layout").classList.toggle("sidebar-pinned", pinned);
       $("layout").classList.remove("sidebar-peek");
       sidebarHovered = false;
-      if (!pinned && fromCollapseClick) {
+      if (pinned) {
+        suppressPeekUntilLeave = false;
+      } else if (fromCollapseClick) {
         suppressPeekUntilLeave = true;
       }
       try { localStorage.setItem("mi_sidebar_pinned", pinned ? "1" : "0"); } catch {}
@@ -2320,20 +2595,29 @@
     $("biliAuthModal").onclick = (ev) => { if (ev.target === $("biliAuthModal")) closeBiliAuthModal(); };
     $("btnBiliGenQr").onclick = startBiliQrLogin;
     $("btnBiliLogout").onclick = async () => {
+      const btn = $("btnBiliLogout");
+      if (btn.disabled) return;
+      btn.disabled = true;
       try {
         await api("/api/auth/bilibili", { method: "DELETE" });
         toast("已清除远程 B 站凭证");
         $("biliQrBox").style.display = "none";
         await refreshBiliAuthStatus();
       } catch (e) { toast(e.message); }
+      finally { btn.disabled = false; }
     };
     $("btnToken").onclick = () => { $("tokenInput").value = getToken(); $("tokenModal").classList.add("open"); };
     $("btnTokenCancel").onclick = () => $("tokenModal").classList.remove("open");
-    $("btnTokenSave").onclick = () => { localStorage.setItem("bili_api_token", $("tokenInput").value.trim()); $("tokenModal").classList.remove("open"); init(); };
+    $("tokenModal").onclick = (ev) => { if (ev.target === $("tokenModal")) $("tokenModal").classList.remove("open"); };
+    $("btnTokenSave").onclick = () => {
+      setToken($("tokenInput").value.trim());
+      $("tokenModal").classList.remove("open");
+      reloadAppData();
+    };
     $("btnEventsClose").onclick = closeEventsModal;
     $("eventsModal").onclick = (ev) => { if (ev.target === $("eventsModal")) closeEventsModal(); };
     window.addEventListener("keydown", (ev) => {
-      if ((ev.metaKey || ev.ctrlKey) && ev.key === "\\") {
+      if ((ev.metaKey || ev.ctrlKey) && (ev.code === "Backslash" || ev.key === "\\")) {
         if (!isMobileView()) {
           ev.preventDefault();
           setSidebarPinned(!isSidebarPinned(), false);
@@ -2341,15 +2625,23 @@
         return;
       }
       if (ev.key === "Escape") {
-        if ($("mermaidModal").classList.contains("open")) closeMermaidLightbox();
-        if (state.showEvents) closeEventsModal();
-        if ($("biliAuthModal").classList.contains("open")) closeBiliAuthModal();
-        if ($("layout").classList.contains("sidebar-peek")) closeSidebarPeek();
+        // Close topmost open overlay one at a time
+        if ($("mermaidModal").classList.contains("open")) { closeMermaidLightbox(); return; }
+        if ($("tokenModal").classList.contains("open")) { $("tokenModal").classList.remove("open"); return; }
+        if ($("rerunModal").classList.contains("open")) { $("rerunModal").classList.remove("open"); return; }
+        if (state.showEvents) { closeEventsModal(); return; }
+        if ($("biliAuthModal").classList.contains("open")) { closeBiliAuthModal(); return; }
+        if (!isLandscape() && state.showToc) { state.showToc = false; syncTocUi(); return; }
+        if ($("layout").classList.contains("sidebar-peek")) { closeSidebarPeek(); }
       }
     });
     $("btnRerunCancel").onclick = () => $("rerunModal").classList.remove("open");
+    $("rerunModal").onclick = (ev) => { if (ev.target === $("rerunModal")) $("rerunModal").classList.remove("open"); };
     $("btnRerunConfirm").onclick = async () => {
       if (!state.rerunTaskId) return;
+      const btn = $("btnRerunConfirm");
+      if (btn.disabled) return;
+      btn.disabled = true;
       try {
         const r = await api(`/api/tasks/${encodeURIComponent(state.rerunTaskId)}/rerun`, {
           method: "POST",
@@ -2362,20 +2654,24 @@
         $("rerunModal").classList.remove("open"); toast("重跑任务已入队");
         await refreshAll(); selectTask(r.task.task_id, true);
       } catch (e) { toast(e.message); }
+      finally { btn.disabled = false; }
     };
+    let resizeRafPending = false;
     window.addEventListener("resize", () => {
-      const land = isLandscape();
-      if (land !== state.lastLandscape) {
-        state.lastLandscape = land;
-        state.showToc = null;
-        syncTocUi();
-      }
-      if (fpState.expanded) applyFloatingPlayerPos();
-    });
-    document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") {
-        refreshBiliAuthStatus();
-      }
+      if (resizeRafPending) return;
+      resizeRafPending = true;
+      requestAnimationFrame(() => {
+        resizeRafPending = false;
+        const land = isLandscape();
+        if (land !== state.lastLandscape) {
+          state.lastLandscape = land;
+          state.showToc = null;
+          if (!land) closeFloatingPlayer();
+          syncTocUi();
+        }
+        if (fpState.expanded) applyFloatingPlayerPos();
+        updateScrollTopBtn();
+      });
     });
     init();
   </script>

@@ -73,8 +73,8 @@ class MlxWhisperASRProvider(BaseASRProvider):
         from core.media_cache import hold_media_lease, media_cache_key
         from core.transcribers.mlx_asr import (
             MlxWhisperTranscriber,
-            build_asr_initial_prompt,
             download_audio_for_asr,
+            infer_asr_language_and_prompt,
         )
 
         part_num = int(metadata.get("part") or 1)
@@ -94,11 +94,11 @@ class MlxWhisperASRProvider(BaseASRProvider):
             if progress_cb and cache_hit:
                 progress_cb("命中音频本地缓存，跳过重复下载，开始本地 ASR...")
             transcriber = MlxWhisperTranscriber(model_repo=self.model_repo)
-            initial_prompt = build_asr_initial_prompt(metadata)
+            language, initial_prompt = infer_asr_language_and_prompt(metadata)
             srt_path, stats = transcriber.transcribe_with_stats(
                 audio_path=audio_path,
                 output_dir=task_dir,
-                language="zh",
+                language=language,
                 initial_prompt=initial_prompt,
                 duration_seconds=metadata.get("duration_seconds"),
                 progress_cb=progress_cb,
