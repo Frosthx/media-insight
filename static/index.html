@@ -96,7 +96,12 @@
             <span>稍后再看</span><span class="wl-count" id="wlCountBadge" style="display:none;"></span>
           </button>
           <button class="sm" id="btnBiliAuth" title="管理远程 B 站扫码登录凭证"><span class="auth-dot" id="biliAuthDot"></span><span id="biliAuthLabel">未登录</span></button>
-          <button class="sm" id="btnToken" style="display:none;" title="配置访问令牌">令牌</button>
+          <button type="button" class="sm icon-dot-btn" id="btnToken" style="display:none;" title="配置访问令牌" aria-label="配置访问令牌">
+            <span class="auth-dot" id="tokenAuthDot"></span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>
+            </svg>
+          </button>
         </div>
       </header>
       <section class="reader-pane" id="readerPane">
@@ -123,11 +128,19 @@
   </div>
   <div class="modal-bg" id="tokenModal" role="dialog" aria-modal="true">
     <div class="modal">
-      <h3>访问令牌设置 (API Token)</h3>
-      <input id="tokenInput" type="password" placeholder="若服务端开启 BILI_API_TOKEN，请在此输入" />
+      <div class="modal-hdr">
+        <h3>访问令牌设置 (API Token)</h3>
+        <button type="button" class="sm" id="btnTokenClose" aria-label="关闭">✕</button>
+      </div>
+      <div class="token-input-wrap">
+        <input id="tokenInput" type="password" autocomplete="off" spellcheck="false" placeholder="若服务端开启 BILI_API_TOKEN，请在此输入" />
+        <button type="button" class="sm token-eye-btn" id="btnTokenToggle" aria-label="显示或隐藏令牌">显示</button>
+      </div>
+      <div style="font-size:11.5px;color:var(--muted);margin-top:6px;">支持在链接末尾附带 <code>#token=你的令牌</code> 打开以自动配对。</div>
       <div class="row" style="margin-top:12px;">
-        <button id="btnTokenCancel">取消</button>
-        <button class="primary" id="btnTokenSave">保存并刷新</button>
+        <button type="button" class="danger" id="btnTokenClear" style="display:none;flex:0 0 auto;">清除</button>
+        <button type="button" id="btnTokenCancel">取消</button>
+        <button type="button" class="primary" id="btnTokenSave">保存并刷新</button>
       </div>
     </div>
   </div>

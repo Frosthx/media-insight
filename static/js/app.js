@@ -955,17 +955,61 @@ async function handleIncomingShare() {
   return true;
 }
 
-function syncTokenBtn() {
+function syncTokenBtn(authenticated = true) {
   const btn = $("btnToken");
-  if (btn) btn.style.display = state.config?.auth_enabled ? "inline-flex" : "none";
+  const dot = $("tokenAuthDot");
+  const enabled = Boolean(state.config?.auth_enabled);
+  if (btn) btn.style.display = enabled ? "inline-flex" : "none";
+  if (dot) dot.classList.toggle("ok", Boolean(enabled && authenticated && getToken()));
+}
+
+function openTokenModal() {
+  const tok = getToken();
+  const inp = $("tokenInput");
+  if (inp) {
+    inp.value = tok;
+    inp.type = "password";
+  }
+  const toggleBtn = $("btnTokenToggle");
+  if (toggleBtn) toggleBtn.textContent = "显示";
+  const clearBtn = $("btnTokenClear");
+  if (clearBtn) clearBtn.style.display = tok ? "inline-flex" : "none";
+  $("tokenModal")?.classList.add("open");
+}
+
+function closeTokenModal() {
+  const inp = $("tokenInput");
+  if (inp) inp.type = "password";
+  const toggleBtn = $("btnTokenToggle");
+  if (toggleBtn) toggleBtn.textContent = "显示";
+  $("tokenModal")?.classList.remove("open");
+}
+
+function consumeHashToken() {
+  const rawHash = window.location.hash || "";
+  if (!rawHash || rawHash.length < 2) return false;
+  const params = new URLSearchParams(rawHash.slice(1));
+  const tok = (params.get("token") || "").trim();
+  if (!tok) return false;
+  setToken(tok);
+  params.delete("token");
+  const restHash = params.toString();
+  const cleanUrl = window.location.pathname + window.location.search + (restHash ? `#${restHash}` : "");
+  history.replaceState(null, "", cleanUrl);
+  toast("已通过配对链接写入访问令牌");
+  return true;
 }
 
 async function reloadAppData() {
   try {
     state.config = await api("/api/config");
     populateSelects();
-    syncTokenBtn();
+    syncTokenBtn(true);
   } catch (e) {
+    if (e.isAuth) {
+      state.config.auth_enabled = true;
+      syncTokenBtn(false);
+    }
     if (!e.isAbort) toast(e.message);
   }
   refreshBiliAuthStatus().then(() => refreshWatchLaterIds(false));
@@ -1055,17 +1099,29 @@ function bindGlobalEvents() {
   };
   $("btnResetFilters").onclick = resetFilters;
 
-  $("btnToken").onclick = () => {
-    $("tokenInput").value = getToken();
-    $("tokenModal").classList.add("open");
-  };
-  $("btnTokenCancel").onclick = () => $("tokenModal").classList.remove("open");
+  $("btnToken").onclick = openTokenModal;
+  $("btnTokenCancel").onclick = closeTokenModal;
+  $("btnTokenClose").onclick = closeTokenModal;
   $("tokenModal").onclick = (ev) => {
-    if (ev.target === $("tokenModal")) $("tokenModal").classList.remove("open");
+    if (ev.target === $("tokenModal")) closeTokenModal();
+  };
+  $("btnTokenToggle").onclick = () => {
+    const inp = $("tokenInput");
+    if (!inp) return;
+    const showing = inp.type === "text";
+    inp.type = showing ? "password" : "text";
+    $("btnTokenToggle").textContent = showing ? "显示" : "隐藏";
+  };
+  $("btnTokenClear").onclick = () => {
+    setToken("");
+    if ($("tokenInput")) $("tokenInput").value = "";
+    if ($("btnTokenClear")) $("btnTokenClear").style.display = "none";
+    syncTokenBtn(false);
+    toast("已清除本地访问令牌");
   };
   $("btnTokenSave").onclick = () => {
     setToken($("tokenInput").value.trim());
-    $("tokenModal").classList.remove("open");
+    closeTokenModal();
     reloadAppData();
   };
 
@@ -1115,7 +1171,7 @@ function bindGlobalEvents() {
     if (ev.key === "Escape") {
       if ($("mermaidModal").classList.contains("open")) { closeMermaidLightbox(); return; }
       if ($("pickerModal").classList.contains("open")) { closeEpisodePicker(); return; }
-      if ($("tokenModal").classList.contains("open")) { $("tokenModal").classList.remove("open"); return; }
+      if ($("tokenModal").classList.contains("open")) { closeTokenModal(); return; }
       if ($("rerunModal").classList.contains("open")) { $("rerunModal").classList.remove("open"); return; }
       if (state.showEvents) { closeEventsModal(); return; }
       if ($("biliAuthModal").classList.contains("open")) { closeBiliAuthModal(); return; }
@@ -1179,6 +1235,7 @@ async function init() {
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(() => {});
   }
+  consumeHashToken();
   await reloadAppData();
   const handled = await handleIncomingShare();
   if (!handled && !state.selectedId && state.tasks.length && window.innerWidth > 860) {

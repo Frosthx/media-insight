@@ -94,9 +94,11 @@ export const getToken = () => {
   }
 };
 export const setToken = (val) => {
-  memToken = val;
+  const cleaned = String(val || "").trim();
+  memToken = cleaned;
   try {
-    localStorage.setItem("bili_api_token", val);
+    if (cleaned) localStorage.setItem("bili_api_token", cleaned);
+    else localStorage.removeItem("bili_api_token");
   } catch {}
 };
 
@@ -144,9 +146,19 @@ export async function api(path, opts = {}) {
     clearTimeout(state.pollTimer);
     const btnToken = $("btnToken");
     if (btnToken) btnToken.style.display = "inline-flex";
+    const tokenDot = $("tokenAuthDot");
+    if (tokenDot) tokenDot.classList.remove("ok");
     const modal = $("tokenModal");
     if (modal && !modal.classList.contains("open")) {
-      $("tokenInput").value = token;
+      const inp = $("tokenInput");
+      if (inp) {
+        inp.value = token;
+        inp.type = "password";
+      }
+      const toggleBtn = $("btnTokenToggle");
+      if (toggleBtn) toggleBtn.textContent = "显示";
+      const clearBtn = $("btnTokenClear");
+      if (clearBtn) clearBtn.style.display = token ? "inline-flex" : "none";
       modal.classList.add("open");
     }
     const err = new Error("需要配置有效的访问令牌");
