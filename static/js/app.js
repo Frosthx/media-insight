@@ -328,7 +328,10 @@ function renderContextTab(context, task, ocrNotes) {
 }
 
 function setViewingDetail(on) {
-  if (!on) closeFloatingPlayer();
+  if (!on) {
+    closeFloatingPlayer();
+    document.body.classList.remove("toc-drawer-open");
+  }
   if (isMobileView()) {
     if (on && !document.body.classList.contains("viewing-detail")) {
       state.listScrollY = window.scrollY;
@@ -669,6 +672,27 @@ function renderDetail(force = false) {
   on("btnCloseDrawer", () => { state.showToc = false; syncTocUi(); });
   on("btnTocCollapse", () => setTocCollapsed(true));
   on("btnTocExpand", () => setTocCollapsed(false));
+
+  const tocRailEl = $("readerTocRail");
+  if (tocRailEl) {
+    let sx = 0;
+    let sy = 0;
+    tocRailEl.addEventListener("touchstart", (ev) => {
+      if (isLandscape() || !ev.touches.length) return;
+      sx = ev.touches[0].clientX;
+      sy = ev.touches[0].clientY;
+    }, { passive: true });
+    tocRailEl.addEventListener("touchend", (ev) => {
+      if (isLandscape() || !ev.changedTouches.length) return;
+      const dx = ev.changedTouches[0].clientX - sx;
+      const dy = Math.abs(ev.changedTouches[0].clientY - sy);
+      if (dx > 56 && dx > dy * 1.3) {
+        state.showToc = false;
+        syncTocUi();
+      }
+    }, { passive: true });
+  }
+  syncTocUi();
 
   setActiveTocUpdater(null);
   if (toc.length && bodyEl) {

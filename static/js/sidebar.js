@@ -10,9 +10,11 @@ export function syncTocUi() {
   const bd = $("tocBackdrop");
   const stack = $("fabStack");
   const open = isTocOpen();
+  const drawerOpen = Boolean(open && !isLandscape() && tocRail && !tocRail.classList.contains("empty-toc"));
   if (tocRail) tocRail.classList.toggle("hidden", !open && !isLandscape());
-  if (bd) bd.classList.toggle("open", open && !isLandscape());
-  if (stack) stack.classList.toggle("hidden", open && !isLandscape());
+  if (bd) bd.classList.toggle("open", drawerOpen);
+  if (stack) stack.classList.toggle("hidden", drawerOpen);
+  document.body.classList.toggle("toc-drawer-open", drawerOpen);
 }
 
 export function setTocCollapsed(collapsed) {
