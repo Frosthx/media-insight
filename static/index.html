@@ -39,6 +39,12 @@
             <button type="button" id="btnInspect" title="解析视频分 P 或所属合集/收藏夹并批量选集" style="flex:0 0 auto;">选集</button>
             <button type="submit" class="primary" id="btnSubmit" style="flex:0 0 auto;">提交</button>
           </div>
+          <div class="submit-shortcuts">
+            <button type="button" class="wl-trigger" id="btnWatchLater" title="查看 B 站稍后再看列表，支持搜索、批量提交或移出">
+              <span>稍后再看</span>
+              <span class="wl-count" id="wlCountBadge" style="display:none;"></span>
+            </button>
+          </div>
         </form>
         <div class="box">
           <input id="searchInput" placeholder="搜索：标题 / UP主 / 分类 / 结论..." />
@@ -151,16 +157,20 @@
     <div class="modal modal-lg picker-modal">
       <div class="modal-hdr">
         <div>
-          <h3>合集 / 分 P 选集提交</h3>
+          <h3 id="pickerTitle">合集 / 分 P 选集提交</h3>
           <div class="picker-subtitle" id="pickerSubtitle"></div>
         </div>
-        <button type="button" class="sm" id="btnPickerClose" aria-label="关闭选集">✕</button>
+        <div class="picker-hdr-actions">
+          <button type="button" class="sm" id="btnPickerRefresh" style="display:none;" title="重新从 B 站同步稍后再看列表">刷新</button>
+          <button type="button" class="sm" id="btnPickerClose" aria-label="关闭选集">✕</button>
+        </div>
       </div>
       <div class="detail-tabs picker-tabs" id="pickerTabs" style="display:none;"></div>
       <div class="picker-toolbar" id="pickerToolbar" style="display:none;">
-        <input id="pickerFilterInput" placeholder="过滤分集标题或序号..." />
+        <input id="pickerFilterInput" placeholder="过滤标题、UP 主或 BV 号..." />
         <div class="picker-quick-btns">
           <button type="button" class="sm" id="btnPickerSelectUnsum">未总结</button>
+          <button type="button" class="sm" id="btnPickerSelectDone" style="display:none;">已总结</button>
           <button type="button" class="sm" id="btnPickerSelectAll">全选</button>
           <button type="button" class="sm" id="btnPickerInvert">反选</button>
           <button type="button" class="sm" id="btnPickerClear">清空</button>
@@ -170,6 +180,7 @@
       <div class="picker-footer">
         <span class="picker-count" id="pickerSelectedCount"></span>
         <div class="picker-footer-actions">
+          <button type="button" class="danger" id="btnPickerRemoveWl" style="display:none;" disabled>移出稍后再看</button>
           <button type="button" id="btnPickerCancel">取消</button>
           <button type="button" class="primary" id="btnPickerSubmit" disabled>批量提交</button>
         </div>

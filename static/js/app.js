@@ -6,6 +6,7 @@ import {
   initEpisodePicker,
   looksLikeCollectionUrl,
   openEpisodePicker,
+  openWatchLaterPicker,
 } from "./picker.js";
 import {
   applyFloatingPlayerPos,
@@ -96,6 +97,41 @@ function renderFilterSummary() {
   txt.textContent = summary;
   txt.title = summary;
   box.style.display = "flex";
+}
+
+function syncWatchLaterUi() {
+  const badge = $("wlCountBadge");
+  if (badge) {
+    if (state.watchLaterCount !== null && state.watchLaterCount >= 0) {
+      badge.textContent = String(state.watchLaterCount);
+      badge.style.display = "inline-block";
+    } else {
+      badge.style.display = "none";
+    }
+  }
+}
+
+async function refreshWatchLaterIds(forceRefresh = false) {
+  try {
+    const data = await api(`/api/bilibili/watch-later/ids?refresh=${forceRefresh ? "true" : "false"}`);
+    if (!data || !data.logged_in) {
+      state.watchLaterBvids = new Set();
+      state.watchLaterAidMap = new Map();
+      state.watchLaterCount = null;
+      syncWatchLaterUi();
+      if (state.selectedId) renderDetail();
+      return;
+    }
+    state.watchLaterBvids = new Set(data.bvids || []);
+    state.watchLaterAidMap = new Map(Object.entries(data.bvid_to_aid || {}));
+    state.watchLaterCount = typeof data.count === "number" ? data.count : state.watchLaterBvids.size;
+    syncWatchLaterUi();
+    if (state.selectedId) renderDetail();
+  } catch (e) {
+    if (!e.isAbort && !e.isAuth && !e.isNetwork) {
+      // Non-fatal
+    }
+  }
 }
 
 async function refreshFacets() {
@@ -416,10 +452,12 @@ function renderDetail(force = false) {
   const hasResult = Boolean(state.selectedResult && state.selectedResult.task.task_id === task.task_id);
   if (state.lastRenderedId !== task.task_id) state.detailTab = "report";
   const hasActiveEvents = isActive && !hasResult && state.selectedEvents.length > 0;
+  const inWatchLater = Boolean(task.bvid && state.watchLaterBvids.has(task.bvid));
   const detailKey = [
     task.task_id,
     task.status,
     task.archived ? "a1" : "a0",
+    inWatchLater ? "wl1" : "wl0",
     task.title || "",
     task.summary_path || "",
     task.transcript_source || "",
@@ -544,6 +582,7 @@ function renderDetail(force = false) {
           </div>
         </div>
         <div class="detail-actions">
+          ${inWatchLater ? '<button class="sm" id="btnRemoveWatchLater" title="从 B 站稍后再看列表中移出该视频">移出稍后再看</button>' : ""}
           <button class="sm" id="btnRerun">重跑</button>
           ${isActive && !hasResult ? "" : '<button class="sm" id="btnEvents">日志</button>'}
           ${isActive
@@ -690,6 +729,28 @@ function renderDetail(force = false) {
     await api(`/api/tasks/${encodeURIComponent(task.task_id)}/cancel`, { method: "POST" });
     toast("已发送中止请求");
     await refreshAll();
+  });
+  bindAction("btnRemoveWatchLater", async () => {
+    if (!task.bvid) return;
+    const aid = state.watchLaterAidMap.get(task.bvid) || null;
+    const res = await api("/api/bilibili/watch-later/remove", {
+      method: "POST",
+      body: JSON.stringify({ bvid: task.bvid, aid }),
+    });
+    if ((res.removed || []).length) {
+      state.watchLaterBvids.delete(task.bvid);
+      state.watchLaterAidMap.delete(task.bvid);
+      state.watchLaterCount =
+        typeof res.remaining_count === "number"
+          ? res.remaining_count
+          : state.watchLaterBvids.size;
+      syncWatchLaterUi();
+      renderDetail(true);
+      toast("已从 B 站稍后再看移出");
+    } else {
+      const errMsg = res.failed?.[0]?.error || "移出失败";
+      toast(`移出稍后再看失败：${errMsg}`);
+    }
   });
   bindAction("btnArchive", async () => {
     await api(`/api/tasks/${encodeURIComponent(task.task_id)}/archive`, { method: "POST" });
@@ -896,7 +957,7 @@ async function reloadAppData() {
   } catch (e) {
     if (!e.isAbort) toast(e.message);
   }
-  refreshBiliAuthStatus();
+  refreshBiliAuthStatus().then(() => refreshWatchLaterIds(false));
   await refreshAll();
 }
 
@@ -935,6 +996,17 @@ function bindGlobalEvents() {
   $("btnInspect").onclick = () => {
     openEpisodePicker($("sourceInput").value.trim());
   };
+  $("btnWatchLater").onclick = () => {
+    if (state.biliAuth && !state.biliAuth.logged_in) {
+      toast("请先扫码登录 B 站后再读取稍后再看");
+      $("biliAuthModal")?.classList.add("open");
+      return;
+    }
+    openWatchLaterPicker(false);
+  };
+  window.addEventListener("bili-auth-changed", () => {
+    refreshWatchLaterIds(true);
+  });
 
   let searchTimer = null;
   $("searchInput").oninput = (e) => {
@@ -1068,6 +1140,7 @@ function bindGlobalEvents() {
         state.lastVisibleRefreshAt = now;
         refreshAll(true);
         refreshBiliAuthStatus();
+        refreshWatchLaterIds(false);
       } else {
         schedulePoll();
       }
@@ -1084,6 +1157,10 @@ async function init() {
     onSubmitted: async (firstTaskId) => {
       await refreshAll();
       if (firstTaskId) selectTask(firstTaskId, true);
+    },
+    onWatchLaterChanged: () => {
+      syncWatchLaterUi();
+      if (state.selectedId) renderDetail();
     },
   });
   bindGlobalEvents();

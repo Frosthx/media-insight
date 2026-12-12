@@ -85,6 +85,7 @@ export async function startBiliQrLogin() {
           toast(p.message || "B 站扫码登录成功");
           box.style.display = "none";
           await refreshBiliAuthStatus();
+          window.dispatchEvent(new CustomEvent("bili-auth-changed", { detail: { logged_in: true } }));
           return;
         }
         if (p.state === "expired" || p.state === "error") {
@@ -132,6 +133,7 @@ export function initBiliAuth() {
       toast("已清除远程 B 站凭证");
       $("biliQrBox").style.display = "none";
       await refreshBiliAuthStatus();
+      window.dispatchEvent(new CustomEvent("bili-auth-changed", { detail: { logged_in: false } }));
     } catch (e) {
       toast(e.message);
     } finally {

@@ -32,6 +32,11 @@ from core.sources.bilibili_auth import (
 )
 from core.sources.bilibili_collection import inspect_bilibili_source, is_collection_source
 from core.sources.bilibili_fetcher import FetchError, normalize_source
+from core.sources.bilibili_watch_later import (
+    fetch_watch_later_items,
+    invalidate_watch_later_cache,
+    remove_from_watch_later,
+)
 from core.transcribers import TRANSCRIPT_SOURCE_LABELS, infer_transcript_source
 from core.writer import list_builtin_prompts
 
@@ -97,6 +102,17 @@ class BatchCreateTasksRequest(BaseModel):
     model: Optional[str] = Field(default=None, description="可选模型名")
     reuse_transcript: bool = Field(default=True)
     enable_ocr: bool = Field(default=False)
+
+
+class WatchLaterRemoveItem(BaseModel):
+    bvid: Optional[str] = None
+    aid: Optional[int] = None
+
+
+class WatchLaterRemoveRequest(BaseModel):
+    bvid: Optional[str] = None
+    aid: Optional[int] = None
+    items: Optional[list[WatchLaterRemoveItem]] = Field(default=None, max_length=50)
 
 
 def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
@@ -355,6 +371,112 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
                 key = (str(item.get("bvid") or "").strip(), int(item.get("part") or 1))
                 item["existing_task"] = status_map.get(key)
         return result
+
+    @app.get("/api/bilibili/watch-later", dependencies=[Depends(require_auth)])
+    def get_bilibili_watch_later(refresh: bool = Query(default=False)) -> dict[str, Any]:
+        if not settings.cookies_file:
+            try:
+                ensure_fresh_bilibili_cookies(settings.credentials_dir)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("watch-later cookie check skipped: %s", exc)
+        try:
+            items = fetch_watch_later_items(
+                cookies_file=settings.effective_cookies_file,
+                force_refresh=refresh,
+            )
+        except FetchError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"获取 B 站稍后再看失败: {exc}") from exc
+
+        pairs = [(str(it["bvid"]), 1) for it in items if it.get("bvid")]
+        status_map = store.get_existing_status_map(pairs)
+        for it in items:
+            it["existing_task"] = status_map.get((str(it["bvid"]), 1))
+
+        return {
+            "resolved_url": "https://www.bilibili.com/watchlater/#/list",
+            "title": "B 站稍后再看",
+            "author": "",
+            "default_group": "watch_later",
+            "total": len(items),
+            "groups": [
+                {
+                    "key": "watch_later",
+                    "kind": "watch_later",
+                    "label": f"稍后再看 ({len(items)})",
+                    "title": "B 站稍后再看",
+                    "author": "",
+                    "total": len(items),
+                    "items": items,
+                }
+            ],
+        }
+
+    @app.get("/api/bilibili/watch-later/ids", dependencies=[Depends(require_auth)])
+    def get_bilibili_watch_later_ids(refresh: bool = Query(default=False)) -> dict[str, Any]:
+        try:
+            items = fetch_watch_later_items(
+                cookies_file=settings.effective_cookies_file,
+                force_refresh=refresh,
+            )
+        except FetchError:
+            return {"logged_in": False, "count": 0, "bvids": [], "bvid_to_aid": {}}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("watch-later ids fetch failed: %s", exc)
+            return {"logged_in": True, "count": 0, "bvids": [], "bvid_to_aid": {}, "error": str(exc)}
+
+        bvids = [str(it["bvid"]) for it in items if it.get("bvid")]
+        bvid_to_aid = {
+            str(it["bvid"]): int(it["aid"])
+            for it in items
+            if it.get("bvid") and it.get("aid")
+        }
+        return {
+            "logged_in": True,
+            "count": len(bvids),
+            "bvids": bvids,
+            "bvid_to_aid": bvid_to_aid,
+        }
+
+    @app.post("/api/bilibili/watch-later/remove", dependencies=[Depends(require_auth)])
+    def remove_bilibili_watch_later(req: WatchLaterRemoveRequest) -> dict[str, Any]:
+        targets: list[dict[str, Any]] = []
+        if req.items:
+            for item in req.items:
+                if item.bvid or item.aid:
+                    targets.append({"bvid": item.bvid, "aid": item.aid})
+        elif req.bvid or req.aid:
+            targets.append({"bvid": req.bvid, "aid": req.aid})
+
+        if not targets:
+            raise HTTPException(status_code=400, detail="请提供至少一个要移出稍后再看的视频 bvid 或 aid")
+        if len(targets) > 50:
+            raise HTTPException(status_code=400, detail="单次最多批量移出 50 个稍后再看视频")
+
+        if not settings.cookies_file:
+            try:
+                ensure_fresh_bilibili_cookies(settings.credentials_dir)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("watch-later remove cookie check skipped: %s", exc)
+
+        try:
+            res = remove_from_watch_later(
+                targets=targets,
+                cookies_file=settings.effective_cookies_file,
+            )
+        except FetchError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"移出稍后再看失败: {exc}") from exc
+
+        logger.info(
+            "watch-later remove: removed=%d failed=%d remaining=%s",
+            len(res["removed"]),
+            len(res["failed"]),
+            res.get("remaining_count"),
+        )
+        return res
 
     @app.post(
         "/api/tasks/batch",
@@ -783,6 +905,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     @app.delete("/api/auth/bilibili", dependencies=[Depends(require_auth)])
     def bilibili_auth_logout() -> dict[str, Any]:
         removed = clear_bilibili_auth(settings.credentials_dir)
+        invalidate_watch_later_cache()
         logger.info("bilibili managed credentials cleared removed=%s", removed)
         return {"cleared": removed}
 

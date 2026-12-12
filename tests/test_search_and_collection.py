@@ -310,3 +310,125 @@ def test_api_facets_inspect_and_batch_submit(tmp_path: Path, monkeypatch: pytest
 
     # New JS module is served
     assert client.get("/js/picker.js").status_code == 200
+
+
+def test_watch_later_client_and_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.sources.bilibili_watch_later import (
+        fetch_watch_later_items,
+        invalidate_watch_later_cache,
+        remove_from_watch_later,
+    )
+
+    invalidate_watch_later_cache()
+    cookie_file = tmp_path / "bili.txt"
+    cookie_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        "core.sources.bilibili_watch_later._load_netscape_cookies",
+        lambda _p: {"SESSDATA": "fake-sess", "bili_jct": "fake-csrf"},
+    )
+    monkeypatch.setattr(
+        "core.sources.bilibili_watch_later._build_cookie_header",
+        lambda *_a, **_kw: "SESSDATA=fake-sess; bili_jct=fake-csrf",
+    )
+    monkeypatch.setattr(
+        "core.sources.bilibili_watch_later._fetch_json_with_412_retry",
+        lambda *_a, **_kw: {
+            "code": 0,
+            "data": {
+                "count": 2,
+                "list": [
+                    {
+                        "aid": 1001,
+                        "bvid": "BV1WL0000001",
+                        "title": "稍后再看测试1",
+                        "duration": 305,
+                        "progress": -1,
+                        "add_at": 1700000001,
+                        "videos": 2,
+                        "owner": {"name": "UP甲"},
+                    },
+                    {
+                        "aid": 1002,
+                        "bvid": "BV1WL0000002",
+                        "title": "稍后再看测试2",
+                        "duration": 620,
+                        "progress": 0,
+                        "add_at": 1700000002,
+                        "videos": 1,
+                        "owner": {"name": "UP乙"},
+                    },
+                ],
+            },
+        },
+    )
+
+    items = fetch_watch_later_items(str(cookie_file), force_refresh=True)
+    assert len(items) == 2
+    assert items[0]["viewed"] is True
+    assert items[0]["aid"] == 1001
+    assert items[1]["author"] == "UP乙"
+
+    posted_forms: list[dict[str, str]] = []
+
+    def _fake_post(_url: str, form_data: dict[str, str], *_a: Any, **_kw: Any) -> dict[str, Any]:
+        posted_forms.append(dict(form_data))
+        return {"code": 0, "message": "0"}
+
+    monkeypatch.setattr("core.sources.bilibili_watch_later._post_form_with_412_retry", _fake_post)
+
+    rem = remove_from_watch_later([{"bvid": "BV1WL0000001", "aid": 1001}], str(cookie_file))
+    assert len(rem["removed"]) == 1
+    assert rem["failed"] == []
+    assert rem["remaining_count"] == 1
+    assert posted_forms == [{"aid": "1001", "csrf": "fake-csrf"}]
+
+    # Cached list now only contains the remaining item
+    cached_items = fetch_watch_later_items(str(cookie_file), force_refresh=False)
+    assert [it["bvid"] for it in cached_items] == ["BV1WL0000002"]
+
+    # FastAPI endpoints integration
+    client, store, _ = _make_client(tmp_path)
+    existing = store.create_task(
+        source="https://www.bilibili.com/video/BV1WL0000002",
+        canonical_url="https://www.bilibili.com/video/BV1WL0000002",
+        bvid="BV1WL0000002",
+        part=1,
+        cli="pi",
+        model=None,
+        prompt="auto",
+        title="稍后再看测试2",
+    )
+    store.update_task(existing["task_id"], status="SUCCEEDED", value_score=9)
+
+    monkeypatch.setattr("server.main.fetch_watch_later_items", lambda **_kw: [dict(cached_items[0])])
+    monkeypatch.setattr(
+        "server.main.remove_from_watch_later",
+        lambda targets, cookies_file=None: {
+            "removed": [{"bvid": t.get("bvid"), "aid": t.get("aid")} for t in targets],
+            "failed": [],
+            "remaining_count": 0,
+        },
+    )
+
+    r_ids = client.get("/api/bilibili/watch-later/ids")
+    assert r_ids.status_code == 200
+    assert r_ids.json()["logged_in"] is True
+    assert r_ids.json()["bvids"] == ["BV1WL0000002"]
+    assert r_ids.json()["bvid_to_aid"] == {"BV1WL0000002": 1002}
+
+    r_wl = client.get("/api/bilibili/watch-later")
+    assert r_wl.status_code == 200
+    wl_items = r_wl.json()["groups"][0]["items"]
+    assert len(wl_items) == 1
+    assert wl_items[0]["existing_task"]["status"] == "SUCCEEDED"
+    assert wl_items[0]["existing_task"]["value_score"] == 9
+
+    r_rm = client.post("/api/bilibili/watch-later/remove", json={"bvid": "BV1WL0000002", "aid": 1002})
+    assert r_rm.status_code == 200
+    assert r_rm.json()["remaining_count"] == 0
+    assert len(r_rm.json()["removed"]) == 1
+
+    # Reject empty remove request
+    assert client.post("/api/bilibili/watch-later/remove", json={}).status_code == 400
+    invalidate_watch_later_cache()

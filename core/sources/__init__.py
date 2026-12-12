@@ -12,6 +12,11 @@ from .bilibili_auth import (
 )
 from .bilibili_collection import inspect_bilibili_source, is_collection_source
 from .bilibili_enricher import enrich_bilibili_context
+from .bilibili_watch_later import (
+    fetch_watch_later_items,
+    invalidate_watch_later_cache,
+    remove_from_watch_later,
+)
 from .bilibili_fetcher import (
     FetchError,
     download_subtitles,
@@ -29,12 +34,15 @@ __all__ = [
     "enrich_bilibili_context",
     "ensure_fresh_bilibili_cookies",
     "fetch_metadata",
+    "fetch_watch_later_items",
     "format_duration",
     "generate_qr_login",
     "get_bilibili_auth_status",
     "inspect_bilibili_source",
+    "invalidate_watch_later_cache",
     "is_collection_source",
     "normalize_source",
     "poll_qr_login",
     "refresh_bilibili_cookies_if_needed",
+    "remove_from_watch_later",
 ]
