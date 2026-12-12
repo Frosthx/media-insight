@@ -100,7 +100,12 @@ function renderFilterSummary() {
 }
 
 function syncWatchLaterUi() {
+  const btn = $("btnWatchLater");
   const badge = $("wlCountBadge");
+  const loggedIn = Boolean(state.biliAuth?.logged_in || state.watchLaterCount !== null);
+  if (btn) {
+    btn.style.display = loggedIn ? "inline-flex" : "none";
+  }
   if (badge) {
     if (state.watchLaterCount !== null && state.watchLaterCount >= 0) {
       badge.textContent = String(state.watchLaterCount);

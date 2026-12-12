@@ -39,12 +39,6 @@
             <button type="button" id="btnInspect" title="解析视频分 P 或所属合集/收藏夹并批量选集" style="flex:0 0 auto;">选集</button>
             <button type="submit" class="primary" id="btnSubmit" style="flex:0 0 auto;">提交</button>
           </div>
-          <div class="submit-shortcuts">
-            <button type="button" class="wl-trigger" id="btnWatchLater" title="查看 B 站稍后再看列表，支持搜索、批量提交或移出">
-              <span>稍后再看</span>
-              <span class="wl-count" id="wlCountBadge" style="display:none;"></span>
-            </button>
-          </div>
         </form>
         <div class="box">
           <input id="searchInput" placeholder="搜索：标题 / UP主 / 分类 / 结论..." />
@@ -98,6 +92,9 @@
             <button type="button" data-width="wide">较宽</button>
             <button type="button" data-width="full">全宽</button>
           </div>
+          <button type="button" class="sm wl-hdr-btn" id="btnWatchLater" style="display:none;" title="查看 B 站稍后再看列表，支持搜索、批量提交或移出">
+            <span>稍后再看</span><span class="wl-count" id="wlCountBadge" style="display:none;"></span>
+          </button>
           <button class="sm" id="btnBiliAuth" title="管理远程 B 站扫码登录凭证"><span class="auth-dot" id="biliAuthDot"></span><span id="biliAuthLabel">未登录</span></button>
           <button class="sm" id="btnToken" title="配置访问令牌">令牌</button>
         </div>

@@ -57,6 +57,21 @@ def _require_logged_in_cookies(cookies_file: Optional[str]) -> dict[str, str]:
     return cookies
 
 
+def _normalize_cover_url(raw_url: Any) -> str:
+    url = str(raw_url or "").strip()
+    if not url:
+        return ""
+    if url.startswith("//"):
+        url = "https:" + url
+    elif url.startswith("http://"):
+        url = "https://" + url[len("http://") :]
+    if not url.startswith("https://"):
+        return ""
+    if "hdslb.com/" in url and "@" not in url:
+        url = f"{url}@240w_150h_1c.webp"
+    return url
+
+
 def fetch_watch_later_items(
     cookies_file: Optional[str],
     force_refresh: bool = False,
@@ -112,6 +127,7 @@ def fetch_watch_later_items(
                 "badge": f"#{idx}",
                 "title": str(raw.get("title") or bvid).strip(),
                 "author": author,
+                "cover": _normalize_cover_url(raw.get("pic")),
                 "duration_seconds": dur,
                 "duration_str": format_duration(dur) if dur is not None else "",
                 "url": f"https://www.bilibili.com/video/{bvid}",

@@ -172,6 +172,21 @@ def is_collection_source(source: str) -> bool:
     return False if bvid else False
 
 
+def _normalize_cover_url(raw_url: Any) -> str:
+    url = str(raw_url or "").strip()
+    if not url:
+        return ""
+    if url.startswith("//"):
+        url = "https:" + url
+    elif url.startswith("http://"):
+        url = "https://" + url[len("http://") :]
+    if not url.startswith("https://"):
+        return ""
+    if "hdslb.com/" in url and "@" not in url:
+        url = f"{url}@240w_150h_1c.webp"
+    return url
+
+
 def _make_item(
     bvid: str,
     part: int,
@@ -181,6 +196,7 @@ def _make_item(
     duration_seconds: Optional[int],
     is_current: bool = False,
     author: str = "",
+    cover: str = "",
 ) -> dict[str, Any]:
     part_num = max(1, int(part or 1))
     url = (
@@ -195,6 +211,7 @@ def _make_item(
         "badge": badge,
         "title": title.strip() or f"{bvid} #{index}",
         "author": author.strip(),
+        "cover": _normalize_cover_url(cover),
         "duration_seconds": duration_seconds,
         "duration_str": format_duration(duration_seconds) if duration_seconds is not None else "",
         "url": url,
@@ -252,6 +269,7 @@ def _fetch_season_group(
                     badge=f"#{idx}",
                     title=str(arc.get("title") or bvid),
                     duration_seconds=_safe_int(arc.get("duration")),
+                    cover=str(arc.get("pic") or ""),
                 )
             )
             if len(items) >= MAX_COLLECTION_ITEMS:
@@ -331,6 +349,7 @@ def _fetch_series_group(
                     badge=f"#{idx}",
                     title=str(arc.get("title") or bvid),
                     duration_seconds=_safe_int(arc.get("duration")),
+                    cover=str(arc.get("pic") or ""),
                 )
             )
             if len(items) >= MAX_COLLECTION_ITEMS:
@@ -405,6 +424,7 @@ def _fetch_favlist_group(
                     title=str(m.get("title") or bvid),
                     duration_seconds=_safe_int(m.get("duration")),
                     author=str((m.get("upper") or {}).get("name") or ""),
+                    cover=str(m.get("cover") or ""),
                 )
             )
             if len(items) >= MAX_COLLECTION_ITEMS:
@@ -515,6 +535,7 @@ def _fetch_video_groups(
                         duration_seconds=ep_dur,
                         is_current=(ep_bvid == bvid),
                         author=author,
+                        cover=str(arc.get("pic") or ""),
                     )
                 )
                 if len(season_items) >= MAX_COLLECTION_ITEMS:

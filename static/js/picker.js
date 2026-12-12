@@ -1,4 +1,4 @@
-import { $, ACTIVE_SET, api, esc, state, toast } from "./state.js";
+import { $, ACTIVE_SET, api, esc, safeHttpUrl, state, toast } from "./state.js";
 
 const COLLECTION_URL_RE =
   /(?:space\.bilibili\.com\/\d+\/(?:channel\/(?:collectiondetail|seriesdetail)|lists\/\d+|favlist)|(?:www\.)?bilibili\.com\/(?:medialist\/(?:detail|play)\/ml\d+|list\/(?:ml\d+|\d+)))/i;
@@ -225,17 +225,28 @@ function renderPickerBody() {
         const curTag = it.is_current && allItems.length > 1 ? '<span class="badge st-pink">当前</span>' : "";
         const viewedTag = isWl && it.viewed ? '<span class="badge st-muted">已看</span>' : "";
         const showAuthor = it.author && (isWl || it.author !== (group.author || pickerState.data.author));
+        const coverUrl = safeHttpUrl(it.cover);
+        const badgeText = it.badge || `#${it.index}`;
+        const leadingVisual = coverUrl
+          ? `
+            <span class="picker-thumb-wrap">
+              <img class="picker-thumb" src="${esc(coverUrl)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />
+              <span class="picker-thumb-idx">${esc(badgeText)}</span>
+              ${it.duration_str ? `<span class="picker-thumb-dur">${esc(it.duration_str)}</span>` : ""}
+            </span>`
+          : `<span class="picker-badge">${esc(badgeText)}</span>`;
+        const metaPieces = [
+          !coverUrl && it.duration_str ? `<span>${esc(it.duration_str)}</span>` : "",
+          showAuthor ? `<span>${esc(it.author)}</span>` : "",
+          isWl && it.videos > 1 ? `<span>${esc(it.videos)}P</span>` : "",
+        ].filter(Boolean);
         return `
           <label class="picker-item ${checked ? "checked" : ""}" data-key="${esc(key)}">
             <input type="checkbox" ${checked ? "checked" : ""} />
-            <span class="picker-badge">${esc(it.badge || `#${it.index}`)}</span>
+            ${leadingVisual}
             <span class="picker-item-main">
               <span class="picker-item-title" title="${esc(it.title)}">${esc(it.title)}</span>
-              <span class="picker-item-meta">
-                ${it.duration_str ? `<span>${esc(it.duration_str)}</span>` : ""}
-                ${showAuthor ? `<span>${esc(it.author)}</span>` : ""}
-                ${isWl && it.videos > 1 ? `<span>${esc(it.videos)}P</span>` : ""}
-              </span>
+              ${metaPieces.length ? `<span class="picker-item-meta">${metaPieces.join("")}</span>` : ""}
             </span>
             <span class="picker-item-tags">${curTag}${viewedTag}${statusTag}</span>
           </label>`;

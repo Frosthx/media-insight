@@ -342,6 +342,7 @@ def test_watch_later_client_and_api(tmp_path: Path, monkeypatch: pytest.MonkeyPa
                         "aid": 1001,
                         "bvid": "BV1WL0000001",
                         "title": "稍后再看测试1",
+                        "pic": "http://i0.hdslb.com/bfs/archive/abc.jpg",
                         "duration": 305,
                         "progress": -1,
                         "add_at": 1700000001,
@@ -367,6 +368,7 @@ def test_watch_later_client_and_api(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert len(items) == 2
     assert items[0]["viewed"] is True
     assert items[0]["aid"] == 1001
+    assert items[0]["cover"] == "https://i0.hdslb.com/bfs/archive/abc.jpg@240w_150h_1c.webp"
     assert items[1]["author"] == "UP乙"
 
     posted_forms: list[dict[str, str]] = []
