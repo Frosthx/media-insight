@@ -142,6 +142,8 @@ export async function api(path, opts = {}) {
   }
   if (res.status === 401) {
     clearTimeout(state.pollTimer);
+    const btnToken = $("btnToken");
+    if (btnToken) btnToken.style.display = "inline-flex";
     const modal = $("tokenModal");
     if (modal && !modal.classList.contains("open")) {
       $("tokenInput").value = token;

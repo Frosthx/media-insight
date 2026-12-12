@@ -955,10 +955,16 @@ async function handleIncomingShare() {
   return true;
 }
 
+function syncTokenBtn() {
+  const btn = $("btnToken");
+  if (btn) btn.style.display = state.config?.auth_enabled ? "inline-flex" : "none";
+}
+
 async function reloadAppData() {
   try {
     state.config = await api("/api/config");
     populateSelects();
+    syncTokenBtn();
   } catch (e) {
     if (!e.isAbort) toast(e.message);
   }
