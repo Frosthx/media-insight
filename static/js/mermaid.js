@@ -81,7 +81,7 @@ export function loadMermaid() {
   return mermaidLoaderPromise;
 }
 
-const mmdView = { scale: 1, x: 0, y: 0, dragging: false, startX: 0, startY: 0, baseX: 0, baseY: 0, rawSvg: "" };
+const mmdView = { scale: 1, x: 0, y: 0, dragging: false, startX: 0, startY: 0, baseX: 0, baseY: 0 };
 
 function applyMmdTransform() {
   const c = $("mmdCanvas");
@@ -110,7 +110,6 @@ export function openMermaidLightbox(svgEl) {
   if (!svgEl) return;
   const canvas = $("mmdCanvas");
   if (!canvas) return;
-  mmdView.rawSvg = svgEl.outerHTML;
 
   // Rewrite SVG IDs on the lightbox clone so marker/style IDs never collide with inline diagrams
   const clone = svgEl.cloneNode(true);
@@ -175,15 +174,6 @@ export function initMermaidLightbox() {
   $("btnMmdClose").onclick = closeMermaidLightbox;
   $("mermaidModal").onclick = (ev) => {
     if (ev.target === $("mermaidModal")) closeMermaidLightbox();
-  };
-  $("btnMmdDownload").onclick = () => {
-    if (!mmdView.rawSvg) return;
-    const blob = new Blob([mmdView.rawSvg], { type: "image/svg+xml;charset=utf-8" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = `diagram_${Date.now()}.svg`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1500);
   };
   vp.addEventListener(
     "wheel",
