@@ -1,57 +1,41 @@
-"""Adapters for invoking AI CLIs (opencode, pi, agy) with streaming JSON events,
-periodic heartbeats during quiet reasoning, timeouts, and process-group cleanup.
+"""Paseo-backed AI runner for Media Insight summarization.
+
+Replaces per-CLI subprocess adapters with a single unified Paseo Agent runtime
+configured via a named Paseo profile (default: ``Media Insight``) inside a
+dedicated Paseo workspace. The created ``agent_id`` is persisted on the task so
+the user can directly continue follow-up Q&A in the exact same conversation.
 """
 
 from __future__ import annotations
 
-import json
-import os
-import re
-import shlex
-import shutil
-import signal
-import subprocess
-import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Any, Optional
+from typing import Any, Callable, Optional
 
+from .paseo_client import (
+    SUMMARIZE_PROMPT_MARKER,
+    PaseoError,
+    get_paseo_logs,
+    inspect_paseo_agent,
+    start_paseo_agent,
+    stop_paseo_agent,
+)
 from .tracker import TaskTracker
 
-SUPPORTED_CLIS = ("opencode", "pi", "agy")
-
-ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
-
-# Server-only secrets/config stripped from untrusted AI CLI child processes
-_STRIPPED_SERVER_ENV_KEYS = (
-    "BILI_API_TOKEN",
-    "MEDIA_INSIGHT_API_TOKEN",
-    "BILI_COOKIES_FILE",
-    "BILI_COOKIES_FROM_BROWSER",
-)
+SUPPORTED_CLIS = ("paseo",)
 
 
 class RunnerError(RuntimeError):
-    """Raised when invoking the configured AI CLI fails."""
+    """Raised when invoking the Paseo AI runtime fails."""
 
-    def __init__(self, message: str, error_code: str = "CLI_ERROR") -> None:
+    def __init__(self, message: str, error_code: str = "PASEO_RUNNER_ERROR") -> None:
         super().__init__(message)
         self.error_code = error_code
 
 
 class RunnerTimeoutError(RunnerError):
-    """Raised when the CLI hits idle or total hard timeout."""
-
-
-@dataclass
-class NormalizedEvent:
-    kind: str  # step_start | thinking | tool_call | tool_result | text | step_finish | error | raw
-    summary: str = ""
-    assistant_text: str = ""
-    is_delta: bool = False
-    tokens: dict[str, int] = field(default_factory=dict)
-    data: dict[str, Any] = field(default_factory=dict)
+    """Raised when the Paseo agent hits idle or total hard timeout."""
 
 
 @dataclass
@@ -64,6 +48,7 @@ class RunnerResult:
     stderr: str
     duration_seconds: float
     output_file: Path
+    agent_id: Optional[str] = None
     used_stdout_fallback: bool = False
     tokens: dict[str, int] = field(default_factory=dict)
 
@@ -74,7 +59,7 @@ def build_instruction(
     insight_filename: Optional[str] = None,
     include_ocr: bool = False,
 ) -> str:
-    """Short, unambiguous instruction telling the CLI exact file paths inside task_dir."""
+    """Build a concise, unambiguous summarization instruction with exact task paths."""
     if task_dir is not None:
         base = task_dir.resolve()
         prompt_path = base / "prompt.rendered.md"
@@ -102,14 +87,17 @@ def build_instruction(
             outputs_desc = f"将最终纯净的 Markdown 总结正文写入 {out_path}"
 
         return (
+            f"{SUMMARIZE_PROMPT_MARKER}\n"
             f"本次任务的工作目录为 {base}。请严格按照 {prompt_path} 的全部要求，"
             f"阅读 {inputs_desc}，并{outputs_desc}。"
             "禁止联网、禁止调用其他技能、禁止搜索或修改工作目录之外的任何文件。"
+            "写完目标文件后，只需简短回复“已完成”即可。"
         )
 
     ocr_hint = "、ocr_notes.txt（若存在）" if include_ocr else ""
     if insight_filename:
         return (
+            f"{SUMMARIZE_PROMPT_MARKER}\n"
             f"请严格按照当前目录下 prompt.rendered.md 的全部要求，阅读当前目录中的 "
             f"metadata.json、context.json（若存在）、transcript.txt{ocr_hint}，"
             f"将最终纯净的 Markdown 报告正文写入 {output_filename}，"
@@ -117,6 +105,7 @@ def build_instruction(
             "禁止联网、禁止调用其他技能、禁止修改其他文件。"
         )
     return (
+        f"{SUMMARIZE_PROMPT_MARKER}\n"
         f"请严格按照当前目录下 prompt.rendered.md 的全部要求，阅读当前目录中的 "
         f"metadata.json、context.json（若存在）、transcript.txt{ocr_hint}，并将最终纯净的 Markdown 总结正文写入 "
         f"当前目录下的 {output_filename}。禁止联网、禁止调用其他技能、禁止修改其他文件。"
@@ -124,289 +113,48 @@ def build_instruction(
 
 
 def build_cli_command(
-    cli: str,
-    instruction: str,
+    cli: str = "paseo",
+    instruction: str = "",
     model: Optional[str] = None,
     extra_args: Optional[list[str]] = None,
+    profile_name: str = "Media Insight",
 ) -> list[str]:
-    """Construct the non-interactive streaming-JSON command line for opencode / pi / agy."""
-    if cli not in SUPPORTED_CLIS:
-        raise RunnerError(f"不支持的 CLI: {cli}。可选: {', '.join(SUPPORTED_CLIS)}", error_code="UNSUPPORTED_CLI")
-
-    extra = list(extra_args or [])
-
-    if cli == "opencode":
-        cmd = ["opencode", "run", "--standalone", "--format", "json", "--thinking", "--auto", "--archived"]
-        if model:
-            cmd.extend(["--model", model])
-        cmd.extend(extra)
+    """Return a human-readable dry-run command summary for Paseo."""
+    cmd = ["paseo", "run", "--profile", profile_name]
+    if model:
+        cmd.extend(["--model", model])
+    if extra_args:
+        cmd.extend(extra_args)
+    if instruction:
         cmd.append(instruction)
-        return cmd
-
-    if cli == "pi":
-        cmd = ["pi", "--mode", "json", "--no-session"]
-        if model:
-            cmd.extend(["--model", model])
-        cmd.extend(extra)
-        cmd.append(instruction)
-        return cmd
-
-    if cli == "agy":
-        cmd = [
-            "agy",
-            "--print",
-            instruction,
-            "--output-format",
-            "stream-json",
-            "--mode",
-            "accept-edits",
-            "--disable-slash-commands",
-        ]
-        if model:
-            cmd.extend(["--model", model])
-        cmd.extend(extra)
-        return cmd
-
-    raise RunnerError(f"未实现的 CLI 适配器: {cli}", error_code="UNSUPPORTED_CLI")
+    return cmd
 
 
-def _strip_ansi(text: str) -> str:
-    return ANSI_ESCAPE_RE.sub("", text)
-
-
-def _compact_tool_target(tool_input: Any) -> str:
-    if not isinstance(tool_input, dict):
-        return ""
-    for key in ("filePath", "file_path", "path", "Path", "filename", "command", "pattern"):
-        val = tool_input.get(key)
-        if isinstance(val, str) and val.strip():
-            text = val.strip()
-            if "/" in text:
-                text = Path(text).name
-            return text[:60]
+def _summarize_timeline_item(item: dict[str, Any]) -> str:
+    ev_type = str(item.get("type") or "")
+    if ev_type == "tool_call":
+        name = str(item.get("name") or "tool")
+        status = str(item.get("status") or "")
+        return f"工具调用: {name}" + (f" [{status}]" if status else "")
+    if ev_type == "reasoning":
+        text = str(item.get("text") or "")
+        return f"深度思考中（{len(text)} 字符）" if text else "深度思考中..."
+    if ev_type == "assistant_message":
+        text = str(item.get("text") or "")
+        return f"模型输出（{len(text)} 字符）" if text else ""
+    if ev_type == "error":
+        return f"Agent 报错: {item.get('message') or item.get('text') or item}"
     return ""
 
 
-def _parse_opencode_event(payload: dict[str, Any]) -> NormalizedEvent:
-    ev_type = str(payload.get("type") or "")
-    part = payload.get("part") if isinstance(payload.get("part"), dict) else {}
-
-    if ev_type == "step_start":
-        return NormalizedEvent(kind="step_start", summary="开始新推理步骤")
-
-    if ev_type == "reasoning":
-        text = str(part.get("text") or "")
-        return NormalizedEvent(
-            kind="thinking",
-            summary=f"推理完成（{len(text)} 字符）" if text else "推理中...",
-            data={"chars": len(text)},
-        )
-
-    if ev_type in {"tool_use", "tool", "tool_call"}:
-        tool_name = str(part.get("tool") or part.get("name") or payload.get("tool") or "tool")
-        state = part.get("state") if isinstance(part.get("state"), dict) else {}
-        status = str(state.get("status") or part.get("status") or "")
-        target = _compact_tool_target(state.get("input") or part.get("input"))
-        target_str = f" ({target})" if target else ""
-        status_str = f" [{status}]" if status else ""
-        return NormalizedEvent(
-            kind="tool_call",
-            summary=f"工具调用: {tool_name}{target_str}{status_str}",
-            data={"tool": tool_name, "target": target, "status": status},
-        )
-
-    if ev_type == "text":
-        text = str(part.get("text") or payload.get("text") or "")
-        return NormalizedEvent(
-            kind="text",
-            summary=f"收到模型回复（{len(text)} 字符）",
-            assistant_text=text,
-            data={"chars": len(text)},
-        )
-
-    if ev_type == "step_finish":
-        tokens_raw = part.get("tokens") if isinstance(part.get("tokens"), dict) else {}
-        tokens = {
-            "input": int(tokens_raw.get("input") or 0),
-            "output": int(tokens_raw.get("output") or 0),
-            "reasoning": int(tokens_raw.get("reasoning") or 0),
-        }
-        reason = str(part.get("reason") or "done")
-        return NormalizedEvent(
-            kind="step_finish",
-            summary=(
-                f"步骤结束 ({reason}) | tokens in:{tokens['input']} "
-                f"out:{tokens['output']} reasoning:{tokens['reasoning']}"
-            ),
-            tokens=tokens,
-            data={"reason": reason, "tokens": tokens},
-        )
-
-    if ev_type == "error":
-        err = payload.get("error") or part.get("error") or payload.get("message") or str(payload)
-        return NormalizedEvent(kind="error", summary=f"CLI 报错: {err}", data={"error": str(err)})
-
-    return NormalizedEvent(kind="raw", summary=f"事件: {ev_type}" if ev_type else "")
-
-
-def _parse_pi_event(payload: dict[str, Any]) -> NormalizedEvent:
-    ev_type = str(payload.get("type") or "")
-
-    if ev_type == "tool_execution_start":
-        tool_name = str(payload.get("toolName") or payload.get("tool") or "tool")
-        target = _compact_tool_target(payload.get("args") or payload.get("input"))
-        suffix = f" ({target})" if target else ""
-        return NormalizedEvent(
-            kind="tool_call",
-            summary=f"工具调用: {tool_name}{suffix}",
-            data={"tool": tool_name, "target": target},
-        )
-
-    if ev_type == "tool_execution_end":
-        tool_name = str(payload.get("toolName") or payload.get("tool") or "tool")
-        is_err = bool(payload.get("isError"))
-        return NormalizedEvent(
-            kind="tool_result",
-            summary=f"工具完成: {tool_name}" + (" [失败]" if is_err else ""),
-            data={"tool": tool_name, "is_error": is_err},
-        )
-
-    if ev_type in {"message_update", "message_end"}:
-        delta = payload.get("assistantMessageEvent") if isinstance(payload.get("assistantMessageEvent"), dict) else {}
-        delta_type = str(delta.get("type") or "")
-        if delta_type == "text_delta":
-            chunk = str(delta.get("delta") or "")
-            return NormalizedEvent(kind="text", summary="", assistant_text=chunk, is_delta=True)
-        if delta_type == "thinking_start":
-            return NormalizedEvent(kind="thinking", summary="开始思考...")
-        if delta_type == "thinking_end":
-            return NormalizedEvent(kind="thinking", summary="思考完成")
-        # Full message fallback on message_end
-        msg = payload.get("message") if isinstance(payload.get("message"), dict) else {}
-        if ev_type == "message_end" and msg.get("role") == "assistant":
-            content = msg.get("content")
-            if isinstance(content, list):
-                texts = [str(c.get("text") or "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
-                joined = "".join(texts)
-                if joined:
-                    return NormalizedEvent(
-                        kind="text",
-                        summary=f"收到模型回复（{len(joined)} 字符）",
-                        assistant_text=joined,
-                    )
-        return NormalizedEvent(kind="raw", summary="")
-
-    if ev_type in {"turn_end", "agent_end"}:
-        return NormalizedEvent(kind="step_finish", summary=f"执行事件: {ev_type}")
-
-    if ev_type == "error":
-        return NormalizedEvent(kind="error", summary=f"CLI 报错: {payload.get('error') or payload}")
-
-    return NormalizedEvent(kind="raw", summary="")
-
-
-def _parse_agy_event(payload: dict[str, Any]) -> NormalizedEvent:
-    ev_type = str(payload.get("type") or payload.get("event") or "")
-
-    if ev_type in {"tool_use", "tool_call"}:
-        tool_name = str(payload.get("name") or payload.get("tool") or "tool")
-        target = _compact_tool_target(payload.get("input") or payload.get("args"))
-        suffix = f" ({target})" if target else ""
-        return NormalizedEvent(
-            kind="tool_call",
-            summary=f"工具调用: {tool_name}{suffix}",
-            data={"tool": tool_name, "target": target},
-        )
-
-    if ev_type in {"tool_result"}:
-        tool_name = str(payload.get("name") or payload.get("tool") or "tool")
-        return NormalizedEvent(kind="tool_result", summary=f"工具完成: {tool_name}")
-
-    if ev_type in {"thinking", "thought", "reasoning"}:
-        text = str(payload.get("text") or payload.get("content") or "")
-        return NormalizedEvent(
-            kind="thinking",
-            summary=f"推理中（{len(text)} 字符）" if text else "推理中...",
-        )
-
-    if ev_type in {"assistant", "message", "text", "result", "delta"}:
-        text = ""
-        if isinstance(payload.get("result"), str):
-            text = payload["result"]
-        elif isinstance(payload.get("text"), str):
-            text = payload["text"]
-        elif isinstance(payload.get("delta"), str):
-            text = payload["delta"]
-        elif isinstance(payload.get("content"), str):
-            text = payload["content"]
-        elif isinstance(payload.get("message"), dict):
-            content = payload["message"].get("content")
-            if isinstance(content, str):
-                text = content
-            elif isinstance(content, list):
-                text = "".join(
-                    str(c.get("text") or "") for c in content if isinstance(c, dict) and c.get("type") == "text"
-                )
-        if text:
-            is_delta = ev_type == "delta"
-            summary = f"收到模型回复（{len(text)} 字符）" if not is_delta else ""
-            return NormalizedEvent(kind="text", summary=summary, assistant_text=text, is_delta=is_delta)
-        if ev_type == "result":
-            return NormalizedEvent(kind="step_finish", summary="执行完成")
-
-    if ev_type == "error":
-        return NormalizedEvent(kind="error", summary=f"CLI 报错: {payload.get('error') or payload.get('message') or payload}")
-
-    return NormalizedEvent(kind="raw", summary="")
-
-
-def parse_cli_event(cli: str, line: str) -> Optional[NormalizedEvent]:
-    """Parse one stdout line from opencode / pi / agy into a normalized event."""
-    cleaned = _strip_ansi(line).strip()
-    if not cleaned:
-        return None
-
-    if cleaned.startswith("{") and cleaned.endswith("}"):
-        try:
-            payload = json.loads(cleaned)
-        except json.JSONDecodeError:
-            return NormalizedEvent(kind="raw", summary=cleaned[:120], assistant_text=cleaned)
-
-        if isinstance(payload, dict):
-            if cli == "opencode":
-                return _parse_opencode_event(payload)
-            if cli == "pi":
-                return _parse_pi_event(payload)
-            if cli == "agy":
-                return _parse_agy_event(payload)
-
-    return NormalizedEvent(kind="raw", summary=cleaned[:120], assistant_text=cleaned)
-
-
-def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
-    """Safely terminate the subprocess and its entire process group."""
-    if proc.poll() is not None:
-        return
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    except PermissionError:
-        proc.terminate()
-
-    deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            return
-        time.sleep(0.1)
-
-    if proc.poll() is None:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            proc.kill()
+def _extract_last_assistant_text(items: list[dict[str, Any]]) -> str:
+    chunks: list[str] = []
+    for it in items:
+        if str(it.get("type") or "") == "assistant_message":
+            txt = str(it.get("text") or "").strip()
+            if txt:
+                chunks.append(txt)
+    return "\n\n".join(chunks).strip()
 
 
 def run_cli_summarizer(
@@ -421,16 +169,21 @@ def run_cli_summarizer(
     timeout: int = 600,
     insight_filename: Optional[str] = None,
     include_ocr: bool = False,
+    *,
+    notes_dir: Optional[Path] = None,
+    video_title: Optional[str] = None,
+    task_id: Optional[str] = None,
+    paseo_profile: str = "Media Insight",
+    paseo_workspace_title: str = "Media Insight",
+    paseo_home: Optional[Path] = None,
+    on_agent_created: Optional[Callable[[str, dict[str, Any]], None]] = None,
+    is_canceled: Optional[Callable[[], bool]] = None,
 ) -> RunnerResult:
-    """Execute the chosen AI CLI inside task_dir with live event streaming,
-    periodic heartbeats during quiet reasoning, and process-group timeout protection.
-    """
-    binary = shutil.which(cli)
-    if not binary:
-        raise RunnerError(
-            f"未在 PATH 中找到 '{cli}' 命令。请确认已安装 '{cli}' 并将其加入 PATH，或通过 --cli 切换到其他已安装的 CLI。",
-            error_code="CLI_NOT_FOUND",
-        )
+    """Run summarization via a dedicated Paseo Agent and wait until completion."""
+    del cli, model, extra_args  # Downstream provider/model are owned by the Paseo Profile
+
+    output_file = task_dir / output_filename
+    output_file.unlink(missing_ok=True)
 
     instruction = build_instruction(
         output_filename,
@@ -438,271 +191,180 @@ def run_cli_summarizer(
         insight_filename=insight_filename,
         include_ocr=include_ocr,
     )
-    command = build_cli_command(cli=cli, instruction=instruction, model=model, extra_args=extra_args)
+    resolved_notes_dir = (notes_dir or task_dir.parent).resolve()
+    agent_title = (video_title or task_dir.name).strip()
+    if len(agent_title) > 96:
+        agent_title = agent_title[:95] + "…"
 
-    output_file = task_dir / output_filename
-    before_mtime = output_file.stat().st_mtime if output_file.exists() else None
-    log_path = task_dir / "run.log"
-    if tracker:
-        tracker.set_artifact("run_log", log_path)
+    labels: dict[str, str] = {"source": "media-insight"}
+    if task_id:
+        labels["media_insight_task"] = task_id
 
-    cmd_str = " ".join(shlex.quote(part) for part in command)
-
-    stdout_raw_chunks: list[str] = []
-    stderr_raw_chunks: list[str] = []
-    delta_chunks: list[str] = []
-    final_messages: list[str] = []
-    total_tokens = {"input": 0, "output": 0, "reasoning": 0}
-
-    state_lock = threading.Lock()
     start_mono = time.monotonic()
+    try:
+        agent_id, profile = start_paseo_agent(
+            prompt=instruction,
+            title=agent_title,
+            notes_dir=resolved_notes_dir,
+            profile_name=paseo_profile,
+            workspace_title=paseo_workspace_title,
+            labels=labels,
+            paseo_home=paseo_home,
+        )
+    except PaseoError as exc:
+        raise RunnerError(str(exc), error_code=exc.error_code) from exc
+
+    resolved_model = (
+        f"{profile['provider']}/{profile['model']}"
+        if profile.get("model")
+        else str(profile.get("provider") or "paseo")
+    )
+    if on_agent_created is not None:
+        on_agent_created(agent_id, profile)
+
+    if tracker:
+        tracker.emit(
+            stage="summarize",
+            event_type="process_started",
+            detail=f"已启动 Paseo 会话 ({profile['name']} · {resolved_model})",
+            data={"agent_id": agent_id, "profile": profile["name"], "model": resolved_model},
+        )
+
     last_activity_mono = start_mono
-    last_display_mono = start_mono
-    last_phase_hint = "初始化 / 思考中"
-    timeout_error: list[RunnerTimeoutError] = []
-    log_closed = False
-    stop_monitor = threading.Event()
+    last_heartbeat_mono = start_mono
+    last_output_size = 0
+    seen_log_count = 0
+    last_status = "running"
+    consecutive_inspect_errors = 0
+    final_items: list[dict[str, Any]] = []
 
-    with log_path.open("w", encoding="utf-8") as log_file:
-        log_file.write(f"Command: {cmd_str}\nCWD: {task_dir}\n\n===== LIVE RAW LOG =====\n")
-        log_file.flush()
+    while True:
+        if is_canceled and is_canceled():
+            stop_paseo_agent(agent_id, paseo_home=paseo_home)
+            raise RunnerError("用户已中止任务", error_code="USER_CANCELED")
 
-        child_env = os.environ.copy()
-        for secret_key in _STRIPPED_SERVER_ENV_KEYS:
-            child_env.pop(secret_key, None)
-        child_env["PWD"] = str(task_dir.resolve())
+        now = time.monotonic()
+        elapsed = now - start_mono
 
-        proc = subprocess.Popen(
-            command,
-            cwd=str(task_dir),
-            env=child_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            start_new_session=True,
-        )
-        if tracker:
-            tracker.set_pid(proc.pid)
-
-        def _pump_stdout(pipe: Optional[IO[str]]) -> None:
-            nonlocal last_activity_mono, last_display_mono, last_phase_hint
-            if pipe is None:
-                return
-            try:
-                for line in pipe:
-                    now = time.monotonic()
-                    event = parse_cli_event(cli, line)
-                    with state_lock:
-                        stdout_raw_chunks.append(line)
-                        if not log_closed:
-                            log_file.write(line)
-                            log_file.flush()
-                        last_activity_mono = now
-
-                        if event:
-                            if event.assistant_text:
-                                if event.is_delta:
-                                    delta_chunks.append(event.assistant_text)
-                                else:
-                                    final_messages.append(event.assistant_text)
-                            if event.tokens:
-                                for k in ("input", "output", "reasoning"):
-                                    total_tokens[k] += int(event.tokens.get(k) or 0)
-                                if tracker:
-                                    tracker.add_tokens(event.tokens)
-                            if event.summary:
-                                last_phase_hint = event.summary
-                                last_display_mono = now
-                                elapsed = int(now - start_mono)
-                                line_out = f"      [{cli} +{elapsed:3d}s] {event.summary}"
-                                if tracker:
-                                    tracker.emit(
-                                        stage="summarize",
-                                        event_type=event.kind,
-                                        detail=event.summary,
-                                        data=event.data,
-                                        print_line=line_out,
-                                    )
-                                else:
-                                    print(line_out, flush=True)
-            finally:
-                pipe.close()
-
-        def _pump_stderr(pipe: Optional[IO[str]]) -> None:
-            nonlocal last_activity_mono
-            if pipe is None:
-                return
-            try:
-                for line in pipe:
-                    now = time.monotonic()
-                    with state_lock:
-                        stderr_raw_chunks.append(line)
-                        if not log_closed:
-                            log_file.write(f"[stderr] {line}")
-                            log_file.flush()
-                        last_activity_mono = now
-            finally:
-                pipe.close()
-
-        def _monitor() -> None:
-            nonlocal last_display_mono
-            while not stop_monitor.wait(1.0):
-                if proc.poll() is not None:
-                    return
-                now = time.monotonic()
-                with state_lock:
-                    elapsed = now - start_mono
-                    idle_s = now - last_activity_mono
-                    quiet_s = now - last_display_mono
-                    hint = last_phase_hint
-
-                # Check output file growth as a real liveness indicator too
-                file_note = ""
-                try:
-                    st = output_file.stat()
-                    if (before_mtime is None or st.st_mtime > before_mtime) and st.st_size > 0:
-                        file_note = f"，已检测到 {output_filename} ({st.st_size} 字节)"
-                except OSError:
-                    pass
-
-                if timeout > 0 and elapsed >= timeout:
-                    err = RunnerTimeoutError(
-                        f"CLI '{cli}' 超过总时长上限（{timeout}s），已中止进程组。日志: {log_path}",
-                        error_code="CLI_HARD_TIMEOUT",
-                    )
-                    with state_lock:
-                        timeout_error.append(err)
-                    _terminate_process_group(proc)
-                    return
-
-                if idle_timeout > 0 and idle_s >= idle_timeout:
-                    err = RunnerTimeoutError(
-                        f"CLI '{cli}' 已连续 {int(idle_s)}s 无任何事件输出（超过 --idle-timeout={idle_timeout}s），"
-                        f"已中止进程组。详细日志: {log_path}",
-                        error_code="CLI_IDLE_TIMEOUT",
-                    )
-                    with state_lock:
-                        timeout_error.append(err)
-                    _terminate_process_group(proc)
-                    return
-
-                if heartbeat_interval > 0 and quiet_s >= heartbeat_interval:
-                    with state_lock:
-                        last_display_mono = now
-                    msg = (
-                        f"      [{cli} +{int(elapsed):3d}s] 运行中（静默 {int(idle_s)}s，"
-                        f"上一状态: {hint}{file_note}）..."
-                    )
-                    idle_int = int(idle_s)
-                    elapsed_int = int(elapsed)
-                    hb_detail = (
-                        f"正在流式生成中（累计耗时 {elapsed_int}s）"
-                        if idle_int <= 2
-                        else f"等待模型响应（已静默 {idle_int}s，累计耗时 {elapsed_int}s）"
-                    )
-                    if tracker:
-                        tracker.emit(
-                            stage="summarize",
-                            event_type="heartbeat",
-                            detail=hb_detail,
-                            data={"elapsed_s": round(elapsed, 1), "idle_s": round(idle_s, 1)},
-                            print_line=msg,
-                        )
-                    else:
-                        print(msg, flush=True)
-
-        t_out = threading.Thread(target=_pump_stdout, args=(proc.stdout,), daemon=True)
-        t_err = threading.Thread(target=_pump_stderr, args=(proc.stderr,), daemon=True)
-        t_mon = threading.Thread(target=_monitor, daemon=True)
-        t_out.start()
-        t_err.start()
-        t_mon.start()
-
-        try:
-            returncode = proc.wait()
-        except KeyboardInterrupt:
-            stop_monitor.set()
-            _terminate_process_group(proc)
-            if tracker:
-                tracker.set_pid(None)
-            raise
-        finally:
-            stop_monitor.set()
-            t_out.join(timeout=5.0)
-            t_err.join(timeout=5.0)
-            t_mon.join(timeout=2.0)
-            if tracker:
-                tracker.set_pid(None)
-
-        elapsed = time.monotonic() - start_mono
-        with state_lock:
-            stdout_text = "".join(stdout_raw_chunks)
-            stderr_text = "".join(stderr_raw_chunks)
-            recorded_timeout = timeout_error[0] if timeout_error else None
-            final_msgs_snapshot = list(final_messages)
-            delta_snapshot = list(delta_chunks)
-
-        if recorded_timeout is not None:
-            with state_lock:
-                log_file.write(
-                    f"\n===== SUMMARY =====\nStatus: TIMEOUT ({recorded_timeout.error_code})\n"
-                    f"DurationSeconds: {elapsed:.2f}\n"
-                )
-                log_closed = True
-            raise recorded_timeout
-
-        file_written = False
-        try:
-            st_out = output_file.stat()
-            if st_out.st_size > 0 and (before_mtime is None or st_out.st_mtime > before_mtime):
-                file_written = True
-        except OSError:
-            file_written = False
-
-        used_fallback = False
-        if not file_written and returncode == 0:
-            # Prefer complete assistant messages; fall back to concatenated streaming deltas
-            fallback_body = "\n\n".join(t.strip() for t in final_msgs_snapshot if t.strip()).strip()
-            if not fallback_body:
-                fallback_body = "".join(delta_snapshot).strip()
-            if fallback_body:
-                output_file.write_text(fallback_body + "\n", encoding="utf-8")
-                file_written = True
-                used_fallback = True
-
-        with state_lock:
-            log_file.write(
-                f"\n===== SUMMARY =====\n"
-                f"ExitCode: {returncode}\n"
-                f"DurationSeconds: {elapsed:.2f}\n"
-                f"UsedStdoutFallback: {used_fallback}\n"
-                f"Tokens: {json.dumps(total_tokens)}\n"
+        if timeout > 0 and elapsed >= timeout:
+            stop_paseo_agent(agent_id, paseo_home=paseo_home)
+            raise RunnerTimeoutError(
+                f"Paseo 总结总耗时超过 {timeout}s，已中止会话 {agent_id}。",
+                error_code="HARD_TIMEOUT",
             )
-            log_closed = True
 
-    if returncode != 0:
-        raise RunnerError(
-            f"CLI '{cli}' 执行失败（退出码 {returncode}）。详细日志已保存到: {log_path}",
-            error_code="CLI_NONZERO_EXIT",
-        )
+        if output_file.is_file():
+            try:
+                cur_size = output_file.stat().st_size
+                if cur_size > last_output_size:
+                    last_output_size = cur_size
+                    last_activity_mono = now
+            except OSError:
+                pass
 
-    if not file_written:
-        raise RunnerError(
-            f"CLI '{cli}' 正常退出，但未生成有效的 {output_filename} 且未提取到正文。请查看日志: {log_path}",
-            error_code="CLI_EMPTY_OUTPUT",
-        )
+        try:
+            info = inspect_paseo_agent(agent_id, paseo_home=paseo_home)
+            consecutive_inspect_errors = 0
+            last_status = info["status"]
+        except PaseoError as exc:
+            consecutive_inspect_errors += 1
+            if consecutive_inspect_errors >= 5:
+                raise RunnerError(f"无法持续获取 Paseo 会话状态: {exc}", error_code=exc.error_code) from exc
+            time.sleep(1.5)
+            continue
+
+        # Poll timeline logs to detect liveness and mirror progress
+        try:
+            items = get_paseo_logs(agent_id, tail=200, paseo_home=paseo_home)
+            final_items = items
+            if len(items) > seen_log_count:
+                new_items = items[seen_log_count:]
+                seen_log_count = len(items)
+                last_activity_mono = now
+                if tracker:
+                    for it in new_items[-4:]:
+                        summary = _summarize_timeline_item(it)
+                        if summary:
+                            tracker.emit(
+                                stage="summarize",
+                                event_type=str(it.get("type") or "activity"),
+                                detail=summary,
+                            )
+        except PaseoError:
+            pass
+
+        if last_status in {"idle", "done", "completed"}:
+            break
+
+        if last_status in {"error", "failed"}:
+            err_detail = ""
+            for it in reversed(final_items):
+                if str(it.get("type") or "") == "error":
+                    err_detail = str(it.get("message") or it.get("text") or "")
+                    break
+            raise RunnerError(
+                f"Paseo Agent 执行失败: {err_detail or last_status}",
+                error_code="PASEO_AGENT_FAILED",
+            )
+
+        if idle_timeout > 0 and (now - last_activity_mono) >= idle_timeout:
+            stop_paseo_agent(agent_id, paseo_home=paseo_home)
+            raise RunnerTimeoutError(
+                f"Paseo 总结连续 {idle_timeout}s 无新进展，已中止会话 {agent_id}。",
+                error_code="IDLE_TIMEOUT",
+            )
+
+        if tracker and heartbeat_interval > 0 and (now - last_heartbeat_mono) >= heartbeat_interval:
+            last_heartbeat_mono = now
+            tracker.emit(
+                stage="summarize",
+                event_type="heartbeat",
+                detail=f"Paseo 深度分析中（{profile['name']} · 已耗时 {int(elapsed)}s）",
+            )
+
+        time.sleep(1.5)
+
+    duration = round(time.monotonic() - start_mono, 2)
+    assistant_text = _extract_last_assistant_text(final_items)
+    used_stdout_fallback = False
+
+    if not output_file.is_file() or output_file.stat().st_size == 0:
+        if len(assistant_text) >= 120:
+            output_file.write_text(assistant_text + "\n", encoding="utf-8")
+            used_stdout_fallback = True
+            if tracker:
+                tracker.emit(
+                    stage="summarize",
+                    event_type="stdout_fallback",
+                    detail=f"Agent 未直接落盘，已自动提取回复写入 {output_filename}（{len(assistant_text)} 字）",
+                )
+        else:
+            raise RunnerError(
+                f"Paseo 会话 {agent_id} 已结束，但未生成非空报告文件 {output_filename}。",
+                error_code="EMPTY_OUTPUT",
+            )
+
+    tokens: dict[str, int] = {}
+    try:
+        final_info = inspect_paseo_agent(agent_id, paseo_home=paseo_home)
+        usage = final_info.get("last_usage")
+        if isinstance(usage, dict):
+            for k in ("inputTokens", "outputTokens", "totalTokens"):
+                if isinstance(usage.get(k), int):
+                    tokens[k] = usage[k]
+    except PaseoError:
+        pass
 
     return RunnerResult(
-        cli=cli,
-        model=model,
-        command=command,
-        returncode=returncode,
-        stdout=stdout_text,
-        stderr=stderr_text,
-        duration_seconds=elapsed,
+        cli="paseo",
+        model=resolved_model,
+        command=["paseo", "run", "--profile", profile["name"], "--agent-id", agent_id],
+        returncode=0,
+        stdout=assistant_text,
+        stderr="",
+        duration_seconds=duration,
         output_file=output_file,
-        used_stdout_fallback=used_fallback,
-        tokens=total_tokens,
+        agent_id=agent_id,
+        used_stdout_fallback=used_stdout_fallback,
+        tokens=tokens,
     )

@@ -1,4 +1,5 @@
 import { closeBiliAuthModal, initBiliAuth, refreshBiliAuthStatus } from "./bili-auth.js";
+import { closeTaskChat, initTaskChat, isChatOpen, openTaskChat, syncChatWithTask } from "./chat.js";
 import { renderMarkdown } from "./markdown.js";
 import { closeMermaidLightbox, hydrateRichBlocks, initMermaidLightbox } from "./mermaid.js";
 import {
@@ -50,14 +51,20 @@ import {
   toast,
 } from "./state.js";
 
-function populateSelects() {
-  const fill = (el, items, def) => {
-    if (!el) return;
-    el.innerHTML = items.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
-    if (def && items.includes(def)) el.value = def;
-  };
-  fill($("cliSelect"), state.config.clis, state.config.default_cli);
-  fill($("rerunCli"), state.config.clis, state.config.default_cli);
+function renderPaseoProfileBadge() {
+  const pill = $("paseoProfilePill");
+  if (!pill) return;
+  const p = state.config?.paseo_profile;
+  if (!p) {
+    pill.textContent = "Paseo";
+    return;
+  }
+  const name = p.name || "Media Insight";
+  pill.textContent = `Paseo · ${name}`;
+  const detail = [p.provider, p.model, p.thinking].filter(Boolean).join(" / ");
+  pill.title = p.available === false
+    ? `Paseo Profile 异常：${p.error || "未找到"}`
+    : `Paseo Profile: ${name}${detail ? ` (${detail})` : ""}`;
 }
 
 function renderFacetSelects() {
@@ -330,6 +337,7 @@ function renderContextTab(context, task, ocrNotes) {
 function setViewingDetail(on) {
   if (!on) {
     closeFloatingPlayer();
+    closeTaskChat();
     document.body.classList.remove("toc-drawer-open");
   }
   if (isMobileView()) {
@@ -586,10 +594,11 @@ function renderDetail(force = false) {
             ${isActive ? "" : sourceBadgeHtml(task.transcript_source, task.transcript_source_label)}
             ${task.author ? `<span class="filter-link" data-filter-author="${esc(task.author)}" title="点击筛选该 UP 主的全部记录">UP: ${esc(task.author)}</span>` : ""}
             ${task.duration_str ? `<span>时长 ${esc(task.duration_str)}</span>` : ""}
-            <span>模板: ${esc(task.prompt)}</span><span>CLI: ${esc(task.cli)}</span>${videoLink}
+            ${task.model ? `<span>${esc(task.model)}</span>` : ""}${videoLink}
           </div>
         </div>
         <div class="detail-actions">
+          ${hasResult ? '<button class="sm primary-outline" id="btnOpenChat" title="基于 Paseo 持久化会话继续追问这篇研报">✦ 追问</button>' : ""}
           ${inWatchLater ? '<button class="sm" id="btnRemoveWatchLater" title="从 B 站稍后再看列表中移出该视频">移出稍后再看</button>' : ""}
           <button class="sm" id="btnRerun">重跑</button>
           ${isActive && !hasResult ? "" : '<button class="sm" id="btnEvents">日志</button>'}
@@ -640,6 +649,7 @@ function renderDetail(force = false) {
     };
   });
   syncFloatingPlayer(task);
+  syncChatWithTask(task);
 
   if (task.bvid) {
     const mdEl = pane.querySelector(".md");
@@ -728,21 +738,6 @@ function renderDetail(force = false) {
   if (bodyEl) bodyEl.addEventListener("scroll", scheduleScrollSync, { passive: true });
   updateScrollTopBtn();
 
-  on("btnRerun", () => {
-    state.rerunTaskId = task.task_id;
-    $("rerunCli").value = task.cli;
-    $("rerunModel").value = task.model || "";
-    $("rerunModal").classList.add("open");
-  });
-  on("btnEvents", async () => {
-    state.showEvents = true;
-    $("eventsModalMeta").innerHTML = badgeHtml(task.status);
-    $("eventsModalBody").innerHTML = '<div class="empty" style="padding:24px 0;">加载中...</div>';
-    $("eventsModal").classList.add("open");
-    const ok = await fetchEvents(task.task_id);
-    renderEventsModal(task, ok);
-  });
-
   const bindAction = (btnId, handler) => {
     const el = $(btnId);
     if (!el) return;
@@ -754,6 +749,28 @@ function renderDetail(force = false) {
       finally { if (el.isConnected) el.disabled = false; }
     };
   };
+
+  on("btnOpenChat", () => openTaskChat(task));
+  bindAction("btnRerun", async () => {
+    const r = await api(`/api/tasks/${encodeURIComponent(task.task_id)}/rerun`, {
+      method: "POST",
+      body: JSON.stringify({
+        prompt: state.config.default_prompt,
+        reuse_transcript: true,
+      }),
+    });
+    toast("重跑任务已入队");
+    await refreshAll();
+    selectTask(r.task.task_id, true);
+  });
+  on("btnEvents", async () => {
+    state.showEvents = true;
+    $("eventsModalMeta").innerHTML = badgeHtml(task.status);
+    $("eventsModalBody").innerHTML = '<div class="empty" style="padding:24px 0;">加载中...</div>';
+    $("eventsModal").classList.add("open");
+    const ok = await fetchEvents(task.task_id);
+    renderEventsModal(task, ok);
+  });
   bindAction("btnCancel", async () => {
     await api(`/api/tasks/${encodeURIComponent(task.task_id)}/cancel`, { method: "POST" });
     toast("已发送中止请求");
@@ -1027,7 +1044,7 @@ function consumeHashToken() {
 async function reloadAppData() {
   try {
     state.config = await api("/api/config");
-    populateSelects();
+    renderPaseoProfileBadge();
     syncTokenBtn(true);
   } catch (e) {
     if (e.isAuth) {
@@ -1056,8 +1073,6 @@ function bindGlobalEvents() {
         body: JSON.stringify({
           source: src,
           prompt: state.config.default_prompt,
-          cli: $("cliSelect").value,
-          model: $("modelInput").value.trim() || null,
           reuse_transcript: true,
         }),
       });
@@ -1154,36 +1169,6 @@ function bindGlobalEvents() {
     if (ev.target === $("eventsModal")) closeEventsModal();
   };
 
-  $("btnRerunCancel").onclick = () => $("rerunModal").classList.remove("open");
-  $("rerunModal").onclick = (ev) => {
-    if (ev.target === $("rerunModal")) $("rerunModal").classList.remove("open");
-  };
-  $("btnRerunConfirm").onclick = async () => {
-    if (!state.rerunTaskId) return;
-    const btn = $("btnRerunConfirm");
-    if (btn.disabled) return;
-    btn.disabled = true;
-    try {
-      const r = await api(`/api/tasks/${encodeURIComponent(state.rerunTaskId)}/rerun`, {
-        method: "POST",
-        body: JSON.stringify({
-          prompt: state.config.default_prompt,
-          cli: $("rerunCli").value,
-          model: $("rerunModel").value.trim() || null,
-          reuse_transcript: true,
-        }),
-      });
-      $("rerunModal").classList.remove("open");
-      toast("重跑任务已入队");
-      await refreshAll();
-      selectTask(r.task.task_id, true);
-    } catch (e) {
-      toast(e.message);
-    } finally {
-      btn.disabled = false;
-    }
-  };
-
   window.addEventListener("keydown", (ev) => {
     if ((ev.metaKey || ev.ctrlKey) && (ev.code === "Backslash" || ev.key === "\\")) {
       if (!isMobileView()) {
@@ -1194,9 +1179,9 @@ function bindGlobalEvents() {
     }
     if (ev.key === "Escape") {
       if ($("mermaidModal").classList.contains("open")) { closeMermaidLightbox(); return; }
+      if (isChatOpen()) { closeTaskChat(); return; }
       if ($("pickerModal").classList.contains("open")) { closeEpisodePicker(); return; }
       if ($("tokenModal").classList.contains("open")) { closeTokenModal(); return; }
-      if ($("rerunModal").classList.contains("open")) { $("rerunModal").classList.remove("open"); return; }
       if (state.showEvents) { closeEventsModal(); return; }
       if ($("biliAuthModal").classList.contains("open")) { closeBiliAuthModal(); return; }
       if (!isLandscape() && state.showToc) { state.showToc = false; syncTocUi(); return; }
@@ -1244,6 +1229,9 @@ async function init() {
   initFloatingPlayer();
   initSidebar();
   initBiliAuth();
+  initTaskChat({
+    getCurrentTask: () => state.tasks.find((t) => t.task_id === state.selectedId) || null,
+  });
   initEpisodePicker({
     onSubmitted: async (firstTaskId) => {
       await refreshAll();

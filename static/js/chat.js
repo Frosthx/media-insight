@@ -1,0 +1,425 @@
+import { renderMarkdown } from "./markdown.js";
+import { $, api, esc, state, toast } from "./state.js";
+
+const chatState = {
+  open: false,
+  taskId: null,
+  agentId: null,
+  status: "none", // none | idle | running | archived | unavailable
+  messages: [],
+  pendingUserMsg: null,
+  quote: "",
+  pollTimer: null,
+  reqSeq: 0,
+  sending: false,
+  lastSig: "",
+  getCurrentTask: null,
+};
+
+function stopChatPoll() {
+  if (chatState.pollTimer) {
+    clearTimeout(chatState.pollTimer);
+    chatState.pollTimer = null;
+  }
+}
+
+function scheduleChatPoll() {
+  stopChatPoll();
+  if (!chatState.open || !chatState.taskId || document.hidden) return;
+  if (chatState.status === "running" || chatState.pendingUserMsg) {
+    chatState.pollTimer = setTimeout(() => fetchTaskChat(chatState.taskId, true), 1200);
+  }
+}
+
+function renderQuoteBar() {
+  const bar = $("chatQuoteBar");
+  const txt = $("chatQuoteText");
+  if (!bar || !txt) return;
+  if (chatState.quote) {
+    txt.textContent = `“${chatState.quote}”`;
+    txt.title = chatState.quote;
+    bar.style.display = "flex";
+  } else {
+    bar.style.display = "none";
+  }
+}
+
+function renderStatusUi() {
+  const pill = $("chatStatusPill");
+  const stopBtn = $("btnChatStop");
+  const sendBtn = $("btnChatSend");
+  const isRunning = chatState.status === "running" || chatState.sending;
+
+  if (pill) {
+    if (isRunning) {
+      pill.textContent = "思考中…";
+      pill.className = "chat-status-pill running";
+    } else if (chatState.agentId && chatState.status === "idle") {
+      pill.textContent = "Paseo 会话已连接";
+      pill.className = "chat-status-pill ok";
+    } else if (chatState.status === "archived") {
+      pill.textContent = "原会话已归档（追问将续建）";
+      pill.className = "chat-status-pill";
+    } else if (chatState.status === "unavailable") {
+      pill.textContent = "Paseo 未连接";
+      pill.className = "chat-status-pill warn";
+    } else {
+      const prof = state.config?.paseo_profile?.name || "Media Insight";
+      pill.textContent = `Paseo · ${prof}`;
+      pill.className = "chat-status-pill";
+    }
+  }
+  if (stopBtn) stopBtn.style.display = isRunning && chatState.agentId ? "inline-flex" : "none";
+  if (sendBtn) sendBtn.disabled = chatState.sending;
+}
+
+function formatUserBubbleHtml(text) {
+  const lines = String(text || "").split("\n");
+  if (lines[0]?.trim() === "> 引用研报片段：") {
+    const quoteLines = [];
+    let i = 1;
+    while (i < lines.length && lines[i].startsWith(">")) {
+      quoteLines.push(lines[i].replace(/^>\s?/, ""));
+      i += 1;
+    }
+    const rest = lines.slice(i).join("\n").trim();
+    return (
+      `<div class="chat-bubble-quote">${esc(quoteLines.join("\n"))}</div>` +
+      `<div class="chat-bubble-text">${esc(rest)}</div>`
+    );
+  }
+  return `<div class="chat-bubble-text">${esc(text)}</div>`;
+}
+
+function renderMessages(forceScroll = false) {
+  const box = $("chatMessages");
+  if (!box) return;
+
+  const list = [...chatState.messages];
+  if (chatState.pendingUserMsg) {
+    const last = list[list.length - 1];
+    const alreadySynced =
+      last && last.role === "user" && last.text.trim() === chatState.pendingUserMsg.trim();
+    if (!alreadySynced) {
+      list.push({ id: "pending_user", role: "user", text: chatState.pendingUserMsg });
+    }
+  }
+
+  const isRunning = chatState.status === "running" || chatState.sending;
+  const sig = `${chatState.taskId}|${isRunning ? 1 : 0}|${list.length}|${list[list.length - 1]?.text?.length || 0}`;
+  if (!forceScroll && sig === chatState.lastSig) {
+    renderStatusUi();
+    return;
+  }
+  const nearBottom = forceScroll || box.scrollHeight - box.scrollTop - box.clientHeight < 64;
+  chatState.lastSig = sig;
+
+  if (!list.length && !isRunning) {
+    box.innerHTML = `
+      <div class="chat-empty">
+        <div class="chat-empty-title">✦ 针对本篇研报继续追问</div>
+        <p>直接续接 Paseo 会话，自动携带研报、完整逐字稿与评论区原声。也可以在正文中<strong>划选任意段落</strong>后点击「追问 AI」。</p>
+        <div class="chat-starters">
+          <button type="button" class="chat-starter" data-prompt="这篇研报里哪些结论有逐字稿原话支撑，哪些属于过度推断？">核对结论与原话</button>
+          <button type="button" class="chat-starter" data-prompt="把核心方法论拆成我明天就能试的 3 个具体动作。">拆成可执行动作</button>
+          <button type="button" class="chat-starter" data-prompt="评论区最值得注意的反对意见或补充视角是什么？">提炼评论区反方视角</button>
+        </div>
+      </div>`;
+    box.querySelectorAll(".chat-starter").forEach((btn) => {
+      btn.onclick = () => {
+        const inp = $("chatInput");
+        if (inp) {
+          inp.value = btn.dataset.prompt || "";
+          autoSizeChatInput();
+          inp.focus();
+        }
+      };
+    });
+    renderStatusUi();
+    return;
+  }
+
+  const rowsHtml = list
+    .map((m) => {
+      if (m.role === "user") {
+        return `<div class="chat-row user"><div class="chat-bubble user">${formatUserBubbleHtml(m.text)}</div></div>`;
+      }
+      const rendered = renderMarkdown(m.text || "");
+      return `<div class="chat-row assistant"><div class="chat-bubble assistant md">${rendered.html}</div></div>`;
+    })
+    .join("");
+
+  const typingHtml = isRunning
+    ? `<div class="chat-row assistant"><div class="chat-bubble assistant chat-typing"><span class="typing-dot"></span><span class="typing-dot"></span><span class="typing-dot"></span><span>Paseo 正在思考并核对原文…</span></div></div>`
+    : "";
+
+  box.innerHTML = rowsHtml + typingHtml;
+  if (nearBottom) {
+    requestAnimationFrame(() => {
+      box.scrollTop = box.scrollHeight;
+    });
+  }
+  renderStatusUi();
+}
+
+async function fetchTaskChat(taskId, silent = false) {
+  if (!taskId) return;
+  const seq = ++chatState.reqSeq;
+  try {
+    const data = await api(`/api/tasks/${encodeURIComponent(taskId)}/chat`);
+    if (seq !== chatState.reqSeq || chatState.taskId !== taskId) return;
+
+    chatState.agentId = data.agent_id || null;
+    chatState.status = data.status || "none";
+    const incoming = Array.isArray(data.messages) ? data.messages : [];
+    chatState.messages = incoming;
+
+    // Clear optimistic placeholder once server returns the synced turn or finishes
+    if (chatState.pendingUserMsg) {
+      const hasMatch = incoming.some(
+        (m) => m.role === "user" && m.text.trim() === chatState.pendingUserMsg.trim()
+      );
+      if (hasMatch || chatState.status !== "running") {
+        chatState.pendingUserMsg = null;
+      }
+    }
+    renderMessages(!silent);
+    scheduleChatPoll();
+  } catch (e) {
+    if (e.isAbort) return;
+    if (!silent) toast(e.message || "加载会话失败");
+  }
+}
+
+function autoSizeChatInput() {
+  const inp = $("chatInput");
+  if (!inp) return;
+  inp.style.height = "auto";
+  inp.style.height = `${Math.min(130, Math.max(36, inp.scrollHeight))}px`;
+}
+
+export function isChatOpen() {
+  return chatState.open;
+}
+
+export function closeTaskChat() {
+  chatState.open = false;
+  stopChatPoll();
+  $("chatDrawer")?.classList.remove("open");
+  $("chatBackdrop")?.classList.remove("open");
+  document.body.classList.remove("chat-drawer-open");
+}
+
+export async function openTaskChat(task, { quote = "" } = {}) {
+  if (!task || !task.task_id) return;
+  hideSelectionAskBtn();
+
+  const switched = chatState.taskId !== task.task_id;
+  chatState.taskId = task.task_id;
+  chatState.open = true;
+  if (switched) {
+    chatState.agentId = task.paseo_agent_id || null;
+    chatState.status = task.paseo_agent_id ? "idle" : "none";
+    chatState.messages = [];
+    chatState.pendingUserMsg = null;
+    chatState.lastSig = "";
+  }
+  if (quote) {
+    chatState.quote = quote.trim().slice(0, 1800);
+  }
+
+  renderQuoteBar();
+  renderStatusUi();
+  $("chatBackdrop")?.classList.add("open");
+  $("chatDrawer")?.classList.add("open");
+  document.body.classList.add("chat-drawer-open");
+
+  if (switched) {
+    const box = $("chatMessages");
+    if (box) box.innerHTML = '<div class="empty" style="padding:36px 0;">正在同步 Paseo 会话…</div>';
+  }
+  await fetchTaskChat(task.task_id, false);
+  const inp = $("chatInput");
+  if (inp) setTimeout(() => inp.focus(), 120);
+}
+
+export function syncChatWithTask(task) {
+  if (!chatState.open) return;
+  if (!task || !task.task_id) {
+    closeTaskChat();
+    return;
+  }
+  if (task.task_id !== chatState.taskId) {
+    chatState.quote = "";
+    openTaskChat(task);
+  }
+}
+
+function hideSelectionAskBtn() {
+  const btn = $("selAskBtn");
+  if (btn) btn.classList.remove("show");
+}
+
+function updateSelectionAskBtn() {
+  const btn = $("selAskBtn");
+  const pane = $("readerPane");
+  if (!btn || !pane || chatState.open) {
+    hideSelectionAskBtn();
+    return;
+  }
+  const task = chatState.getCurrentTask ? chatState.getCurrentTask() : null;
+  if (!task || !task.summary_path) {
+    hideSelectionAskBtn();
+    return;
+  }
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+    hideSelectionAskBtn();
+    return;
+  }
+  const text = sel.toString().trim();
+  if (text.length < 4 || text.length > 1800) {
+    hideSelectionAskBtn();
+    return;
+  }
+  const range = sel.getRangeAt(0);
+  const anchorEl =
+    range.commonAncestorContainer.nodeType === 1
+      ? range.commonAncestorContainer
+      : range.commonAncestorContainer.parentElement;
+  if (!anchorEl || !anchorEl.closest(".md, .intel-card, .ctx-section")) {
+    hideSelectionAskBtn();
+    return;
+  }
+  const rect = range.getBoundingClientRect();
+  if (!rect || (rect.width === 0 && rect.height === 0)) {
+    hideSelectionAskBtn();
+    return;
+  }
+
+  const btnW = 104;
+  const left = Math.max(12, Math.min(window.innerWidth - btnW - 12, rect.left + rect.width / 2 - btnW / 2));
+  const preferTop = rect.top > 96;
+  const top = preferTop ? rect.top - 42 : Math.min(window.innerHeight - 54, rect.bottom + 10);
+
+  btn.dataset.quote = text;
+  btn.style.left = `${Math.round(left)}px`;
+  btn.style.top = `${Math.round(top)}px`;
+  btn.classList.add("show");
+}
+
+export function initTaskChat({ getCurrentTask } = {}) {
+  chatState.getCurrentTask = getCurrentTask || null;
+
+  $("btnChatClose")?.addEventListener("click", closeTaskChat);
+  $("chatBackdrop")?.addEventListener("click", closeTaskChat);
+  $("btnChatRefresh")?.addEventListener("click", () => {
+    if (chatState.taskId) fetchTaskChat(chatState.taskId, false);
+  });
+  $("btnChatQuoteClear")?.addEventListener("click", () => {
+    chatState.quote = "";
+    renderQuoteBar();
+  });
+
+  $("btnChatStop")?.addEventListener("click", async () => {
+    if (!chatState.taskId) return;
+    try {
+      await api(`/api/tasks/${encodeURIComponent(chatState.taskId)}/chat/stop`, { method: "POST" });
+      toast("已发送停止指令");
+      setTimeout(() => {
+        if (chatState.taskId) fetchTaskChat(chatState.taskId, true);
+      }, 600);
+    } catch (e) {
+      toast(e.message || "停止失败");
+    }
+  });
+
+  const inp = $("chatInput");
+  if (inp) {
+    inp.addEventListener("input", autoSizeChatInput);
+    inp.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && window.innerWidth > 860) {
+        ev.preventDefault();
+        $("chatForm")?.requestSubmit();
+      }
+    });
+  }
+
+  $("chatForm")?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    if (!chatState.taskId || chatState.sending) return;
+    const msg = ($("chatInput")?.value || "").trim();
+    if (!msg) return;
+
+    const quote = chatState.quote;
+    const displayMsg = quote
+      ? `> 引用研报片段：\n${quote.split("\n").map((l) => `> ${l}`).join("\n")}\n\n${msg}`
+      : msg;
+
+    chatState.sending = true;
+    chatState.pendingUserMsg = displayMsg;
+    chatState.status = "running";
+    if ($("chatInput")) {
+      $("chatInput").value = "";
+      autoSizeChatInput();
+    }
+    chatState.quote = "";
+    renderQuoteBar();
+    renderMessages(true);
+
+    try {
+      const res = await api(`/api/tasks/${encodeURIComponent(chatState.taskId)}/chat`, {
+        method: "POST",
+        body: JSON.stringify({ message: msg, quote: quote || null }),
+      });
+      chatState.agentId = res.agent_id || chatState.agentId;
+      chatState.status = "running";
+      scheduleChatPoll();
+    } catch (e) {
+      chatState.pendingUserMsg = null;
+      chatState.status = chatState.agentId ? "idle" : "none";
+      if ($("chatInput")) {
+        $("chatInput").value = msg;
+        autoSizeChatInput();
+      }
+      if (quote) {
+        chatState.quote = quote;
+        renderQuoteBar();
+      }
+      renderMessages(false);
+      toast(e.message || "发送追问失败");
+    } finally {
+      chatState.sending = false;
+      renderStatusUi();
+    }
+  });
+
+  // Highlight-to-ask floating button
+  const selBtn = $("selAskBtn");
+  if (selBtn) {
+    selBtn.addEventListener("pointerdown", (ev) => {
+      ev.preventDefault();
+      const quote = selBtn.dataset.quote || "";
+      const task = chatState.getCurrentTask ? chatState.getCurrentTask() : null;
+      hideSelectionAskBtn();
+      try {
+        window.getSelection()?.removeAllRanges();
+      } catch {}
+      if (task && quote) openTaskChat(task, { quote });
+    });
+  }
+
+  let selTimer = null;
+  const scheduleSelCheck = () => {
+    clearTimeout(selTimer);
+    selTimer = setTimeout(updateSelectionAskBtn, 160);
+  };
+  document.addEventListener("selectionchange", scheduleSelCheck);
+  document.addEventListener("mouseup", scheduleSelCheck);
+  document.addEventListener("touchend", scheduleSelCheck);
+  window.addEventListener("scroll", hideSelectionAskBtn, { passive: true, capture: true });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stopChatPoll();
+    else if (chatState.open && chatState.taskId) fetchTaskChat(chatState.taskId, true);
+  });
+}

@@ -29,6 +29,9 @@ class Settings:
     media_ttl_days: float
     media_cleanup_hour: int
     ocr_max_duration: int
+    paseo_home: Path = Path("~/.paseo").expanduser()
+    paseo_profile: str = "Media Insight"
+    paseo_workspace_title: str = "Media Insight"
 
     @property
     def prompts_dir(self) -> Path:
@@ -128,6 +131,10 @@ def load_settings() -> Settings:
 
     cookies_file_raw = os.getenv("BILI_COOKIES_FILE", "").strip()
     api_token_raw = os.getenv("BILI_API_TOKEN", "").strip()
+    paseo_home_raw = os.getenv("PASEO_HOME", "").strip()
+    paseo_home = Path(paseo_home_raw).expanduser().resolve() if paseo_home_raw else (Path.home() / ".paseo").resolve()
+    paseo_profile = os.getenv("MEDIA_INSIGHT_PASEO_PROFILE", "Media Insight").strip() or "Media Insight"
+    paseo_workspace_title = os.getenv("MEDIA_INSIGHT_PASEO_WORKSPACE", "Media Insight").strip() or "Media Insight"
 
     return Settings(
         host=os.getenv("BILI_SERVER_HOST", "127.0.0.1").strip() or "127.0.0.1",
@@ -138,7 +145,7 @@ def load_settings() -> Settings:
         db_path=db_path,
         credentials_dir=credentials_dir,
         media_cache_dir=media_cache_dir,
-        default_cli=os.getenv("BILI_DEFAULT_CLI", "pi").strip() or "pi",
+        default_cli="paseo",
         default_prompt=os.getenv("BILI_DEFAULT_PROMPT", "auto").strip() or "auto",
         cookies_from_browser=os.getenv("BILI_COOKIES_FROM_BROWSER", "edge").strip(),
         cookies_file=cookies_file_raw or None,
@@ -150,4 +157,7 @@ def load_settings() -> Settings:
         media_ttl_days=_env_float("MEDIA_INSIGHT_MEDIA_TTL_DAYS", 3.0, min_val=0.0),
         media_cleanup_hour=_env_int("MEDIA_INSIGHT_CLEANUP_HOUR", 0, min_val=0, max_val=23),
         ocr_max_duration=_env_int("MEDIA_INSIGHT_OCR_MAX_DURATION", 3600, min_val=0),
+        paseo_home=paseo_home,
+        paseo_profile=paseo_profile,
+        paseo_workspace_title=paseo_workspace_title,
     )

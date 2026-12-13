@@ -9,7 +9,7 @@ from pathlib import Path
 
 from core.cleaner import _clean_cue_text, _join_texts
 from core.media_cache import cleanup_expired_media, hold_media_lease
-from core.runners import _parse_agy_event, _parse_pi_event
+from core.runners import SUPPORTED_CLIS, build_instruction
 from core.taxonomy import normalize_and_register_style
 from core.transcribers.mlx_asr import infer_asr_language_and_prompt
 from core.transcribers.vision_ocr import _merge_temporal_entries, _select_within_budget
@@ -103,20 +103,12 @@ def test_writer_insight_normalization_and_taxonomy_hygiene(tmp_path: Path) -> No
         assert normalize_and_register_style(noise, data_dir=tmp_path) == ""
 
 
-def test_runner_streaming_delta_vs_final_message() -> None:
-    pi_delta = _parse_pi_event(
-        {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "你"}}
-    )
-    pi_final = _parse_pi_event(
-        {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "你好世界"}]}}
-    )
-    assert pi_delta.is_delta is True and pi_delta.assistant_text == "你"
-    assert pi_final.is_delta is False and pi_final.assistant_text == "你好世界"
-
-    agy_delta = _parse_agy_event({"type": "delta", "delta": "abc"})
-    agy_result = _parse_agy_event({"type": "result", "result": "abcdef"})
-    assert agy_delta.is_delta is True
-    assert agy_result.is_delta is False
+def test_runner_is_paseo_only_and_marks_summarize_prompt(tmp_path: Path) -> None:
+    assert SUPPORTED_CLIS == ("paseo",)
+    inst = build_instruction("summary_auto.md", task_dir=tmp_path, insight_filename="insight.json")
+    assert inst.startswith("[MEDIA_INSIGHT_SUMMARIZE]")
+    assert "summary_auto.md" in inst
+    assert "insight.json" in inst
 
 
 def test_config_handles_blank_numeric_env_vars(monkeypatch) -> None:

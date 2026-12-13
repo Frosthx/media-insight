@@ -19,6 +19,17 @@ from pydantic import BaseModel, Field
 from core import __version__
 from core.media_cache import MediaCleanupScheduler, cleanup_expired_media
 from core.net import install_ipv4_preference
+from core.paseo_client import (
+    QNA_CTX_END,
+    QNA_CTX_START,
+    PaseoError,
+    get_paseo_chat_messages,
+    inspect_paseo_agent,
+    load_paseo_profile,
+    send_paseo_message,
+    start_paseo_agent,
+    stop_paseo_agent,
+)
 from core.runners import SUPPORTED_CLIS
 from core.sources.bilibili_auth import (
     clear_bilibili_auth,
@@ -113,6 +124,11 @@ class WatchLaterRemoveRequest(BaseModel):
     bvid: Optional[str] = None
     aid: Optional[int] = None
     items: Optional[list[WatchLaterRemoveItem]] = Field(default=None, max_length=50)
+
+
+class TaskChatRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=8000, description="追问内容")
+    quote: Optional[str] = Field(default=None, max_length=2000, description="可选划词引用片段")
 
 
 def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
@@ -279,13 +295,37 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             "default_prompt": settings.default_prompt,
         }
 
+    def _get_paseo_profile_summary() -> dict[str, Any]:
+        try:
+            p = load_paseo_profile(settings.paseo_profile, settings.paseo_home)
+            return {
+                "name": p["name"],
+                "provider": p["provider"],
+                "model": p.get("model"),
+                "thinking": p.get("thinkingOptionId"),
+                "mode": p.get("modeId"),
+                "available": True,
+            }
+        except PaseoError as exc:
+            return {
+                "name": settings.paseo_profile,
+                "provider": None,
+                "model": None,
+                "thinking": None,
+                "mode": None,
+                "available": False,
+                "error": str(exc),
+            }
+
     @app.get("/api/config", dependencies=[Depends(require_auth)])
     def get_config() -> dict[str, Any]:
         return {
             "prompts": list_builtin_prompts(settings.prompts_dir),
             "clis": list(SUPPORTED_CLIS),
-            "default_cli": settings.default_cli,
+            "default_cli": "paseo",
             "default_prompt": settings.default_prompt,
+            "paseo_profile": _get_paseo_profile_summary(),
+            "paseo_workspace": settings.paseo_workspace_title,
             "auth_enabled": bool(settings.api_token),
             "max_workers": settings.max_workers,
             "media_ttl_days": settings.media_ttl_days,
@@ -300,11 +340,8 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     # ---------- Task Endpoints ----------
     @app.post("/api/tasks", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require_auth)])
     def create_task(req: CreateTaskRequest) -> JSONResponse:
-        cli = (req.cli or settings.default_cli).strip()
-        if cli not in SUPPORTED_CLIS:
-            raise HTTPException(
-                status_code=400, detail=f"不支持的 cli: {cli}，可选: {', '.join(SUPPORTED_CLIS)}"
-            )
+        cli = "paseo"
+        _normalize_model(req.model)
 
         prompt = (req.prompt or settings.default_prompt).strip()
         builtin_prompts = list_builtin_prompts(settings.prompts_dir)
@@ -324,14 +361,13 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         except FetchError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        model = _normalize_model(req.model)
         task, deduplicated = store.create_or_get_active_task(
             source=req.source.strip(),
             canonical_url=canonical_url,
             bvid=bvid,
             part=part or 1,
             cli=cli,
-            model=model,
+            model=None,
             prompt=prompt,
             reuse_transcript=req.reuse_transcript,
             enable_ocr=req.enable_ocr,
@@ -484,18 +520,14 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         dependencies=[Depends(require_auth)],
     )
     def create_tasks_batch(req: BatchCreateTasksRequest) -> dict[str, Any]:
-        cli = (req.cli or settings.default_cli).strip()
-        if cli not in SUPPORTED_CLIS:
-            raise HTTPException(
-                status_code=400, detail=f"不支持的 cli: {cli}，可选: {', '.join(SUPPORTED_CLIS)}"
-            )
+        cli = "paseo"
+        _normalize_model(req.model)
         prompt = (req.prompt or settings.default_prompt).strip()
         builtin_prompts = list_builtin_prompts(settings.prompts_dir)
         if prompt not in builtin_prompts:
             raise HTTPException(
                 status_code=400, detail=f"未找到内置模板: {prompt}，可选: {', '.join(builtin_prompts)}"
             )
-        model = _normalize_model(req.model)
 
         created: list[dict[str, Any]] = []
         deduplicated: list[dict[str, Any]] = []
@@ -514,7 +546,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
                 bvid=bvid,
                 part=part or 1,
                 cli=cli,
-                model=model,
+                model=None,
                 prompt=prompt,
                 reuse_transcript=req.reuse_transcript,
                 enable_ocr=req.enable_ocr,
@@ -742,22 +774,19 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         old = store.get_task(task_id)
         if not old:
             raise HTTPException(status_code=404, detail="原任务不存在")
-        cli = (req.cli or old["cli"] or settings.default_cli).strip()
-        if cli not in SUPPORTED_CLIS:
-            raise HTTPException(status_code=400, detail=f"不支持的 cli: {cli}")
+        _normalize_model(req.model)
         prompt = (req.prompt or old["prompt"] or settings.default_prompt).strip()
         builtin_prompts = list_builtin_prompts(settings.prompts_dir)
         if prompt not in builtin_prompts:
             raise HTTPException(status_code=400, detail=f"未找到内置模板: {prompt}")
 
-        resolved_model = _normalize_model(req.model) if req.model is not None else _normalize_model(old.get("model"))
         new_task = store.create_task(
             source=old["canonical_url"] or old["source"],
             canonical_url=old["canonical_url"] or old["source"],
             bvid=old.get("bvid"),
             part=int(old.get("part") or 1),
-            cli=cli,
-            model=resolved_model,
+            cli="paseo",
+            model=None,
             prompt=prompt,
             reuse_transcript=req.reuse_transcript,
             enable_ocr=req.enable_ocr,
@@ -768,6 +797,154 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         )
         worker_pool.notify()
         return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content={"task": new_task})
+
+    # ---------- Per-Task Persistent Paseo Follow-up Chat ----------
+    def _build_legacy_qna_bootstrap(task: dict[str, Any], formatted_question: str) -> str:
+        task_dir_raw = task.get("task_dir")
+        base_dir = _resolve_in_notes_dir(task_dir_raw) if task_dir_raw else None
+        files_list: list[str] = []
+        if base_dir and base_dir.is_dir():
+            summary_raw = task.get("summary_path")
+            summary_p = _resolve_in_notes_dir(summary_raw) if summary_raw else None
+            if summary_p and summary_p.is_file():
+                files_list.append(f"研报正文：{summary_p}")
+            for fname, label in (
+                ("transcript.txt", "完整逐字稿"),
+                ("context.json", "UP 主背景与评论区原声"),
+                ("ocr_notes.txt", "画面 OCR 增量文字"),
+                ("metadata.json", "视频元数据"),
+            ):
+                p = base_dir / fname
+                if p.is_file() and p.stat().st_size > 0:
+                    files_list.append(f"{label}：{p}")
+        files_block = "\n".join(f"- {line}" for line in files_list) or "- （暂无本地文件）"
+        title = str(task.get("title") or task.get("bvid") or task.get("task_id") or "")
+        author = str(task.get("author") or "")
+        return (
+            f"{QNA_CTX_START}\n"
+            f"你正在担任 Media Insight 深度研报的随身解读助手。用户正在阅读视频「{title}」"
+            f"{f'（UP主：{author}）' if author else ''}的研报，并准备针对内容进行多轮追问。\n"
+            f"请按需阅读以下本地原始素材来准确、有据地回答问题（必要时直接核对逐字稿和原评论，不要编造；"
+            f"除非用户明确要求，不要修改本地文件，也不要调用无关技能）：\n"
+            f"{files_block}\n"
+            f"{QNA_CTX_END}\n\n"
+            f"{formatted_question}"
+        )
+
+    @app.get("/api/tasks/{task_id}/chat", dependencies=[Depends(require_auth)])
+    def get_task_chat(task_id: str) -> dict[str, Any]:
+        task = store.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        profile_summary = _get_paseo_profile_summary()
+        agent_id = (task.get("paseo_agent_id") or "").strip()
+        if not agent_id:
+            return {
+                "task_id": task_id,
+                "agent_id": None,
+                "status": "none",
+                "messages": [],
+                "profile": profile_summary,
+            }
+        try:
+            info = inspect_paseo_agent(agent_id, paseo_home=settings.paseo_home)
+            messages = get_paseo_chat_messages(agent_id, paseo_home=settings.paseo_home)
+            st = "archived" if info.get("archived") else info.get("status", "idle")
+            return {
+                "task_id": task_id,
+                "agent_id": agent_id,
+                "status": st,
+                "provider": info.get("provider") or "",
+                "model": info.get("model") or "",
+                "thinking": info.get("thinking") or "",
+                "messages": messages,
+                "profile": profile_summary,
+            }
+        except PaseoError as exc:
+            return {
+                "task_id": task_id,
+                "agent_id": agent_id,
+                "status": "unavailable",
+                "error": str(exc),
+                "messages": [],
+                "profile": profile_summary,
+            }
+
+    @app.post("/api/tasks/{task_id}/chat", dependencies=[Depends(require_auth)])
+    def send_task_chat(task_id: str, req: TaskChatRequest) -> dict[str, Any]:
+        task = store.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if task["status"] in ACTIVE_STATUSES:
+            raise HTTPException(status_code=409, detail="该视频仍在总结中，请等待总结完成后再追问")
+
+        user_msg = req.message.strip()
+        if not user_msg:
+            raise HTTPException(status_code=400, detail="追问内容不能为空")
+        quote_raw = (req.quote or "").strip()
+        if quote_raw:
+            quoted_lines = "\n".join(f"> {line}" for line in quote_raw.splitlines())
+            formatted = f"> 引用研报片段：\n{quoted_lines}\n\n{user_msg}"
+        else:
+            formatted = user_msg
+
+        existing_agent_id = (task.get("paseo_agent_id") or "").strip()
+        can_reuse = False
+        if existing_agent_id:
+            try:
+                info = inspect_paseo_agent(existing_agent_id, paseo_home=settings.paseo_home)
+                can_reuse = not info.get("archived")
+            except PaseoError:
+                can_reuse = False
+
+        try:
+            if can_reuse:
+                send_paseo_message(
+                    existing_agent_id,
+                    formatted,
+                    wait=False,
+                    behavior="queue",
+                    paseo_home=settings.paseo_home,
+                )
+                return {
+                    "task_id": task_id,
+                    "agent_id": existing_agent_id,
+                    "status": "running",
+                    "created": False,
+                }
+
+            bootstrap = _build_legacy_qna_bootstrap(task, formatted)
+            agent_title = str(task.get("title") or task.get("bvid") or task_id).strip()
+            new_agent_id, profile = start_paseo_agent(
+                prompt=bootstrap,
+                title=agent_title[:96],
+                notes_dir=settings.notes_dir,
+                profile_name=settings.paseo_profile,
+                workspace_title=settings.paseo_workspace_title,
+                labels={"source": "media-insight", "media_insight_task": task_id},
+                paseo_home=settings.paseo_home,
+            )
+            store.update_task(task_id, paseo_agent_id=new_agent_id)
+            return {
+                "task_id": task_id,
+                "agent_id": new_agent_id,
+                "status": "running",
+                "created": True,
+                "profile": profile["name"],
+            }
+        except PaseoError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/tasks/{task_id}/chat/stop", dependencies=[Depends(require_auth)])
+    def stop_task_chat(task_id: str) -> dict[str, Any]:
+        task = store.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        agent_id = (task.get("paseo_agent_id") or "").strip()
+        if not agent_id:
+            return {"stopped": False, "agent_id": None}
+        stopped = stop_paseo_agent(agent_id, paseo_home=settings.paseo_home)
+        return {"stopped": stopped, "agent_id": agent_id}
 
     @app.post("/api/tasks/{task_id}/cancel", dependencies=[Depends(require_auth)])
     def cancel_task(task_id: str) -> dict[str, Any]:

@@ -70,13 +70,17 @@ class PipelineConfig:
     ocr_max_duration: int = 3600
     allow_custom_prompt_path: bool = False
     on_demand_cookie_refresh: bool = True
+    notes_dir: Optional[Path] = None
+    paseo_home: Optional[Path] = None
+    paseo_profile: str = "Media Insight"
+    paseo_workspace_title: str = "Media Insight"
 
 
 @dataclass(frozen=True)
 class PipelineRequest:
     source: str
     prompt: str = "auto"
-    cli: str = "pi"
+    cli: str = "paseo"
     model: Optional[str] = None
     reuse_transcript: bool = True
     enable_ocr: bool = False
@@ -676,9 +680,17 @@ def run_media_pipeline(
     tracker.set_stage(
         "summarize",
         "SUMMARIZING",
-        detail=f"正在调用 {req.cli} 生成深度情报报告...",
+        detail=f"正在通过 Paseo ({config.paseo_profile}) 生成深度情报报告...",
     )
     try:
+        def _on_agent_created(agent_id: str, profile: dict[str, Any]) -> None:
+            resolved_model = (
+                f"{profile['provider']}/{profile['model']}"
+                if profile.get("model")
+                else str(profile.get("provider") or "paseo")
+            )
+            _emit_progress(paseo_agent_id=agent_id, cli="paseo", model=resolved_model)
+
         result = run_cli_summarizer(
             cli=req.cli,
             task_dir=task_dir,
@@ -691,6 +703,14 @@ def run_media_pipeline(
             timeout=config.timeout,
             insight_filename=insight_filename,
             include_ocr=used_ocr,
+            notes_dir=config.notes_dir or task_dir.parent,
+            video_title=str(metadata.get("title") or metadata.get("bvid") or ""),
+            task_id=req.run_id,
+            paseo_profile=config.paseo_profile,
+            paseo_workspace_title=config.paseo_workspace_title,
+            paseo_home=config.paseo_home,
+            on_agent_created=_on_agent_created,
+            is_canceled=hooks.is_canceled,
         )
         if hooks.is_canceled():
             tracker.mark_failed("USER_CANCELED", "用户取消任务", status="CANCELED")
@@ -713,8 +733,8 @@ def run_media_pipeline(
         finalize_markdown(
             output_path=result.output_file,
             metadata=metadata,
-            cli=req.cli,
-            model=req.model,
+            cli=result.cli,
+            model=result.model,
             prompt_name=prompt_name,
             insight=insight_data,
             transcript_source=transcript_source or None,

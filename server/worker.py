@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
+from core.paseo_client import stop_paseo_agent
 from core.pipeline import (
     PipelineConfig,
     PipelineHooks,
@@ -133,6 +134,14 @@ class TaskWorkerPool:
 
         if pid:
             self._terminate_pgid_with_escalation(int(pid), grace_seconds=3.0)
+
+        paseo_agent_id = task.get("paseo_agent_id")
+        if paseo_agent_id:
+            threading.Thread(
+                target=stop_paseo_agent,
+                args=(str(paseo_agent_id), self.settings.paseo_home),
+                daemon=True,
+            ).start()
 
         return self.store.update_task(
             task_id,
@@ -338,6 +347,10 @@ class TaskWorkerPool:
             ocr_max_duration=self.settings.ocr_max_duration,
             allow_custom_prompt_path=False,
             on_demand_cookie_refresh=True,
+            notes_dir=self.settings.notes_dir,
+            paseo_home=self.settings.paseo_home,
+            paseo_profile=self.settings.paseo_profile,
+            paseo_workspace_title=self.settings.paseo_workspace_title,
         )
         req = PipelineRequest(
             source=task["source"],

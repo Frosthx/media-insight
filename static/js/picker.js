@@ -543,8 +543,6 @@ export function initEpisodePicker({ onSubmitted, onWatchLaterChanged } = {}) {
             duration_str: it.duration_str || null,
           })),
           prompt: state.config.default_prompt,
-          cli: $("cliSelect")?.value || state.config.default_cli,
-          model: $("modelInput")?.value.trim() || null,
           reuse_transcript: true,
         }),
       });

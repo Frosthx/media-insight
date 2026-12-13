@@ -49,15 +49,16 @@ DEFAULT_OUTPUT_DIR = _default_data_dir() / "notes"
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="summarize.py",
-        description="抓取 B 站视频字幕并调用 opencode / pi / agy 生成结构化 Markdown 总结。",
+        description="抓取 B 站视频字幕并通过 Paseo Profile 生成结构化 Markdown 深度研报。",
     )
     parser.add_argument(
         "source",
         nargs="?",
         help="B 站视频链接（支持普通链接、b23.tv 短链、?p=N 分P链接）或 BV 号",
     )
-    parser.add_argument("--cli", choices=SUPPORTED_CLIS, default="pi", help="用于分析总结的 AI CLI（默认: pi）")
-    parser.add_argument("--model", default=None, help="可选，透传给 CLI 的模型名称；不传时使用所选 CLI 的默认模型")
+    parser.add_argument("--cli", choices=SUPPORTED_CLIS, default="paseo", help="AI 执行引擎（统一为 paseo）")
+    parser.add_argument("--paseo-profile", default="Media Insight", help="Paseo Agent Profile 名称（默认: Media Insight）")
+    parser.add_argument("--model", default=None, help="保留兼容参数（实际模型由 Paseo Profile 决定）")
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -162,6 +163,8 @@ def main(argv: list[str] | None = None) -> int:
         ocr_max_duration=ocr_max_duration,
         allow_custom_prompt_path=True,
         on_demand_cookie_refresh=True,
+        notes_dir=args.output_dir,
+        paseo_profile=args.paseo_profile,
     )
     req = PipelineRequest(
         source=args.source,

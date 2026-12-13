@@ -176,7 +176,8 @@ class TaskStore:
                     content_style TEXT,
                     watch_recommendation TEXT,
                     top_motivation TEXT,
-                    value_verdict TEXT
+                    value_verdict TEXT,
+                    paseo_agent_id TEXT
                 )
                 """
             )
@@ -197,6 +198,8 @@ class TaskStore:
                 conn.execute("ALTER TABLE tasks ADD COLUMN top_motivation TEXT")
             if "value_verdict" not in cols:
                 conn.execute("ALTER TABLE tasks ADD COLUMN value_verdict TEXT")
+            if "paseo_agent_id" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN paseo_agent_id TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_bvid ON tasks(bvid)")
@@ -205,6 +208,7 @@ class TaskStore:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_content_style ON tasks(content_style)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_value_score ON tasks(value_score)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_author ON tasks(author)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_paseo_agent_id ON tasks(paseo_agent_id)")
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row | None) -> Optional[dict[str, Any]]:
@@ -438,6 +442,7 @@ class TaskStore:
             "watch_recommendation",
             "top_motivation",
             "value_verdict",
+            "paseo_agent_id",
         }
         filtered = {k: v for k, v in fields.items() if k in allowed}
         filtered.setdefault("updated_at", now_iso())

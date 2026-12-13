@@ -33,11 +33,12 @@
         </div>
         <form class="box" id="submitForm">
           <textarea id="sourceInput" placeholder="粘贴 B 站分享文案、视频 / 分 P / 合集链接或 BV 号..." required></textarea>
-          <div class="row">
-            <select id="cliSelect" title="AI CLI"></select>
-            <input id="modelInput" placeholder="模型(可选)" />
-            <button type="button" id="btnInspect" title="解析视频分 P 或所属合集/收藏夹并批量选集" style="flex:0 0 auto;">选集</button>
-            <button type="submit" class="primary" id="btnSubmit" style="flex:0 0 auto;">提交</button>
+          <div class="submit-actions">
+            <span class="paseo-pill" id="paseoProfilePill" title="由 Paseo Profile 统一调度模型">Paseo</span>
+            <div class="submit-btns">
+              <button type="button" id="btnInspect" title="解析视频分 P 或所属合集/收藏夹并批量选集">选集</button>
+              <button type="submit" class="primary" id="btnSubmit">提交</button>
+            </div>
           </div>
         </form>
         <div class="box">
@@ -144,16 +145,6 @@
       </div>
     </div>
   </div>
-  <div class="modal-bg" id="rerunModal" role="dialog" aria-modal="true">
-    <div class="modal">
-      <h3>重新分析任务</h3>
-      <div class="row"><select id="rerunCli"></select><input id="rerunModel" placeholder="模型(留空默认)" /></div>
-      <div class="row" style="margin-top:12px;">
-        <button id="btnRerunCancel">取消</button>
-        <button class="primary" id="btnRerunConfirm">提交重跑</button>
-      </div>
-    </div>
-  </div>
   <div class="modal-bg" id="eventsModal" role="dialog" aria-modal="true">
     <div class="modal modal-lg">
       <div class="modal-hdr">
@@ -248,6 +239,30 @@
       <div class="fp-stage" id="fpStage"></div>
     </div>
   </div>
+  <div class="chat-backdrop" id="chatBackdrop"></div>
+  <aside class="chat-drawer" id="chatDrawer" role="dialog" aria-modal="true" aria-label="AI 追问">
+    <div class="chat-hdr">
+      <div class="chat-hdr-left">
+        <span class="chat-title">✦ AI 追问</span>
+        <span class="chat-status-pill" id="chatStatusPill"></span>
+      </div>
+      <div class="chat-hdr-actions">
+        <button type="button" class="sm" id="btnChatRefresh" title="同步 Paseo 最新会话">刷新</button>
+        <button type="button" class="sm" id="btnChatClose" aria-label="关闭追问">✕</button>
+      </div>
+    </div>
+    <div class="chat-messages" id="chatMessages"></div>
+    <div class="chat-quote-bar" id="chatQuoteBar" style="display:none;">
+      <div class="chat-quote-text" id="chatQuoteText"></div>
+      <button type="button" class="chat-quote-clear" id="btnChatQuoteClear" aria-label="清除引用">✕</button>
+    </div>
+    <form class="chat-composer" id="chatForm">
+      <textarea id="chatInput" rows="1" placeholder="针对这篇研报继续追问…"></textarea>
+      <button type="button" class="sm danger" id="btnChatStop" style="display:none;">停止</button>
+      <button type="submit" class="primary sm" id="btnChatSend">发送</button>
+    </form>
+  </aside>
+  <button type="button" class="sel-ask-btn" id="selAskBtn" aria-label="追问选中内容">✦ 追问 AI</button>
   <div class="toast" id="toast"></div>
   <script type="module" src="/js/app.js"></script>
 </body>
