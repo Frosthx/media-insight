@@ -395,12 +395,7 @@ function renderList() {
         : "";
       const isRunning = ACTIVE_SET.has(t.status);
       const srcBadge = isRunning ? "" : sourceBadgeHtml(t.transcript_source, t.transcript_source_label);
-      const metaLeft = [
-        t.author ? `<span>${esc(t.author)}</span>` : "",
-        !ins ? `<span>${esc(t.prompt)} · ${esc(t.cli)}</span>` : "",
-      ]
-        .filter(Boolean)
-        .join("");
+      const metaLeft = t.author ? `<span>${esc(t.author)}</span>` : "";
       const elapsedRight = t.elapsed_seconds
         ? `<span data-elapsed-id="${esc(t.task_id)}" style="margin-left:auto;">${Math.round(t.elapsed_seconds)}s</span>`
         : "";
