@@ -13,8 +13,13 @@ const chatState = {
   reqSeq: 0,
   sending: false,
   lastSig: "",
+  selectionQuote: "",
   getCurrentTask: null,
 };
+
+function isMobileSelectionUi() {
+  return window.innerWidth <= 860 || Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
+}
 
 function stopChatPoll() {
   if (chatState.pollTimer) {
@@ -256,14 +261,17 @@ export function syncChatWithTask(task) {
 }
 
 function hideSelectionAskBtn() {
-  const btn = $("selAskBtn");
-  if (btn) btn.classList.remove("show");
+  $("selAskBtn")?.classList.remove("show");
+  $("selAskDock")?.classList.remove("show");
+  document.body.classList.remove("sel-dock-open");
 }
 
 function updateSelectionAskBtn() {
   const btn = $("selAskBtn");
+  const dock = $("selAskDock");
+  const preview = $("selAskPreview");
   const pane = $("readerPane");
-  if (!btn || !pane || chatState.open) {
+  if ((!btn && !dock) || !pane || chatState.open) {
     hideSelectionAskBtn();
     return;
   }
@@ -291,6 +299,23 @@ function updateSelectionAskBtn() {
     hideSelectionAskBtn();
     return;
   }
+
+  chatState.selectionQuote = text;
+
+  if (isMobileSelectionUi() && dock) {
+    btn?.classList.remove("show");
+    if (preview) {
+      const compact = text.replace(/\s+/g, " ");
+      preview.textContent = `“${compact}”`;
+    }
+    dock.classList.add("show");
+    document.body.classList.add("sel-dock-open");
+    return;
+  }
+
+  dock?.classList.remove("show");
+  document.body.classList.remove("sel-dock-open");
+  if (!btn) return;
   const rect = range.getBoundingClientRect();
   if (!rect || (rect.width === 0 && rect.height === 0)) {
     hideSelectionAskBtn();
@@ -302,7 +327,6 @@ function updateSelectionAskBtn() {
   const preferTop = rect.top > 96;
   const top = preferTop ? rect.top - 42 : Math.min(window.innerHeight - 54, rect.bottom + 10);
 
-  btn.dataset.quote = text;
   btn.style.left = `${Math.round(left)}px`;
   btn.style.top = `${Math.round(top)}px`;
   btn.classList.add("show");
@@ -394,30 +418,37 @@ export function initTaskChat({ getCurrentTask } = {}) {
     }
   });
 
-  // Highlight-to-ask floating button
-  const selBtn = $("selAskBtn");
-  if (selBtn) {
-    selBtn.addEventListener("pointerdown", (ev) => {
-      ev.preventDefault();
-      const quote = selBtn.dataset.quote || "";
-      const task = chatState.getCurrentTask ? chatState.getCurrentTask() : null;
-      hideSelectionAskBtn();
-      try {
-        window.getSelection()?.removeAllRanges();
-      } catch {}
-      if (task && quote) openTaskChat(task, { quote });
-    });
-  }
+  // Highlight-to-ask triggers (desktop floating pill + mobile bottom dock)
+  const triggerSelectionAsk = (ev) => {
+    ev.preventDefault();
+    const quote = chatState.selectionQuote || "";
+    const task = chatState.getCurrentTask ? chatState.getCurrentTask() : null;
+    hideSelectionAskBtn();
+    try {
+      window.getSelection()?.removeAllRanges();
+    } catch {}
+    if (task && quote) openTaskChat(task, { quote });
+  };
+  $("selAskBtn")?.addEventListener("pointerdown", triggerSelectionAsk);
+  $("btnSelAskDock")?.addEventListener("pointerdown", triggerSelectionAsk);
 
   let selTimer = null;
   const scheduleSelCheck = () => {
     clearTimeout(selTimer);
-    selTimer = setTimeout(updateSelectionAskBtn, 160);
+    selTimer = setTimeout(updateSelectionAskBtn, 140);
   };
   document.addEventListener("selectionchange", scheduleSelCheck);
   document.addEventListener("mouseup", scheduleSelCheck);
   document.addEventListener("touchend", scheduleSelCheck);
-  window.addEventListener("scroll", hideSelectionAskBtn, { passive: true, capture: true });
+  window.addEventListener(
+    "scroll",
+    () => {
+      // Desktop floating pill tracks absolute viewport rect so hide on scroll;
+      // mobile bottom dock stays anchored safely while user adjusts selection.
+      if (!isMobileSelectionUi()) hideSelectionAskBtn();
+    },
+    { passive: true, capture: true }
+  );
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) stopChatPoll();
     else if (chatState.open && chatState.taskId) fetchTaskChat(chatState.taskId, true);
