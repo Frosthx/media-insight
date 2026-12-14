@@ -23,12 +23,14 @@ from .bilibili_fetcher import BVID_RE, FetchError, format_duration
 WATCH_LATER_API_URL = "https://api.bilibili.com/x/v2/history/toview/web"
 WATCH_LATER_DEL_URL = "https://api.bilibili.com/x/v2/history/toview/del"
 WATCH_LATER_CACHE_TTL = 60.0
+WATCH_LATER_STALE_TTL = 1800.0
 
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, Any] = {
     "cookies_key": "",
     "fetched_at": 0.0,
     "items": [],
+    "refreshing": False,
 }
 
 
@@ -48,6 +50,18 @@ def invalidate_watch_later_cache() -> None:
         _CACHE["fetched_at"] = 0.0
         _CACHE["items"] = []
         _CACHE["cookies_key"] = ""
+        _CACHE["refreshing"] = False
+
+
+def has_warm_watch_later_cache(cookies_file: Optional[str]) -> bool:
+    cache_key = _cookies_cache_key(cookies_file)
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        return bool(
+            _CACHE["cookies_key"] == cache_key
+            and _CACHE["fetched_at"] > 0
+            and (now - float(_CACHE["fetched_at"])) < WATCH_LATER_STALE_TTL
+        )
 
 
 def _require_logged_in_cookies(cookies_file: Optional[str]) -> dict[str, str]:
@@ -72,24 +86,11 @@ def _normalize_cover_url(raw_url: Any) -> str:
     return url
 
 
-def fetch_watch_later_items(
+def _fetch_watch_later_from_bilibili(
     cookies_file: Optional[str],
-    force_refresh: bool = False,
+    cache_key: str,
     timeout: float = 12.0,
 ) -> list[dict[str, Any]]:
-    """Fetch the user's Bilibili Watch Later list with a short in-memory cache."""
-    _require_logged_in_cookies(cookies_file)
-    cache_key = _cookies_cache_key(cookies_file)
-    now = time.monotonic()
-
-    if not force_refresh:
-        with _CACHE_LOCK:
-            if (
-                _CACHE["cookies_key"] == cache_key
-                and (now - float(_CACHE["fetched_at"] or 0.0)) < WATCH_LATER_CACHE_TTL
-            ):
-                return [dict(it) for it in _CACHE["items"]]
-
     cookie_header = _build_cookie_header(cookies_file, timeout=min(timeout, 8.0))
     payload = _fetch_json_with_412_retry(
         WATCH_LATER_API_URL,
@@ -145,6 +146,59 @@ def fetch_watch_later_items(
         _CACHE["items"] = [dict(it) for it in items]
 
     return items
+
+
+def _trigger_background_refresh(cookies_file: Optional[str], cache_key: str, timeout: float = 12.0) -> None:
+    with _CACHE_LOCK:
+        if _CACHE["refreshing"]:
+            return
+        _CACHE["refreshing"] = True
+
+    def _run() -> None:
+        try:
+            _fetch_watch_later_from_bilibili(cookies_file, cache_key, timeout=timeout)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            with _CACHE_LOCK:
+                _CACHE["refreshing"] = False
+
+    threading.Thread(target=_run, name="wl-revalidate", daemon=True).start()
+
+
+def fetch_watch_later_items(
+    cookies_file: Optional[str],
+    force_refresh: bool = False,
+    allow_stale: bool = True,
+    timeout: float = 12.0,
+) -> list[dict[str, Any]]:
+    """Fetch the user's Bilibili Watch Later list with stale-while-revalidate caching."""
+    _require_logged_in_cookies(cookies_file)
+    cache_key = _cookies_cache_key(cookies_file)
+    now = time.monotonic()
+
+    if not force_refresh:
+        with _CACHE_LOCK:
+            if _CACHE["cookies_key"] == cache_key and _CACHE["fetched_at"] > 0:
+                age = now - float(_CACHE["fetched_at"])
+                if age < WATCH_LATER_CACHE_TTL:
+                    return [dict(it) for it in _CACHE["items"]]
+                if allow_stale and age < WATCH_LATER_STALE_TTL:
+                    cached_copy = [dict(it) for it in _CACHE["items"]]
+                    should_revalidate = not _CACHE["refreshing"]
+                else:
+                    cached_copy = None
+                    should_revalidate = False
+            else:
+                cached_copy = None
+                should_revalidate = False
+
+        if cached_copy is not None:
+            if should_revalidate:
+                _trigger_background_refresh(cookies_file, cache_key, timeout=timeout)
+            return cached_copy
+
+    return _fetch_watch_later_from_bilibili(cookies_file, cache_key, timeout=timeout)
 
 
 def _resolve_aid_for_bvid(

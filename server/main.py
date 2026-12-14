@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -45,6 +46,7 @@ from core.sources.bilibili_collection import inspect_bilibili_source, is_collect
 from core.sources.bilibili_fetcher import FetchError, normalize_source
 from core.sources.bilibili_watch_later import (
     fetch_watch_later_items,
+    has_warm_watch_later_cache,
     invalidate_watch_later_cache,
     remove_from_watch_later,
 )
@@ -198,6 +200,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         version=__version__,
         lifespan=lifespan,
     )
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
     app.state.settings = settings
     app.state.store = store
     app.state.worker_pool = worker_pool
@@ -410,14 +413,16 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
 
     @app.get("/api/bilibili/watch-later", dependencies=[Depends(require_auth)])
     def get_bilibili_watch_later(refresh: bool = Query(default=False)) -> dict[str, Any]:
-        if not settings.cookies_file:
+        eff_cookies = settings.effective_cookies_file
+        if not settings.cookies_file and (refresh or not has_warm_watch_later_cache(eff_cookies)):
             try:
                 ensure_fresh_bilibili_cookies(settings.credentials_dir)
+                eff_cookies = settings.effective_cookies_file
             except Exception as exc:  # noqa: BLE001
                 logger.warning("watch-later cookie check skipped: %s", exc)
         try:
             items = fetch_watch_later_items(
-                cookies_file=settings.effective_cookies_file,
+                cookies_file=eff_cookies,
                 force_refresh=refresh,
             )
         except FetchError as exc:

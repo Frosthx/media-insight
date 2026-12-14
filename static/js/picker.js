@@ -9,8 +9,10 @@ const MAX_BATCH_SELECT = 50;
 const pickerState = {
   open: false,
   loading: false,
+  refreshing: false,
   mode: "inspect", // "inspect" | "watch_later"
   data: null,
+  watchLaterCache: null,
   activeGroupKey: "",
   selectedByGroup: new Map(),
   filterText: "",
@@ -112,7 +114,8 @@ function renderPickerBody() {
   if (titleEl) titleEl.textContent = isWl ? "B 站稍后再看" : "合集 / 分 P 选集提交";
   if (refreshBtn) {
     refreshBtn.style.display = isWl ? "inline-flex" : "none";
-    refreshBtn.disabled = pickerState.loading;
+    refreshBtn.disabled = pickerState.loading || pickerState.refreshing;
+    refreshBtn.textContent = pickerState.refreshing ? "同步中…" : "刷新";
   }
   if (btnDone) btnDone.style.display = isWl ? "inline-flex" : "none";
 
@@ -352,12 +355,10 @@ export async function openWatchLaterPicker(forceRefresh = false) {
   const modal = $("pickerModal");
   if (!modal) return;
 
+  const hasWarm = Boolean(!forceRefresh && pickerState.watchLaterCache);
   pickerState.open = true;
-  pickerState.loading = true;
   pickerState.mode = "watch_later";
-  pickerState.data = null;
   pickerState.activeGroupKey = "watch_later";
-  pickerState.selectedByGroup = new Map();
   if (!forceRefresh) {
     pickerState.filterText = "";
     const filterInput = $("pickerFilterInput");
@@ -366,6 +367,18 @@ export async function openWatchLaterPicker(forceRefresh = false) {
   pickerState.renderLimit = PAGE_STEP;
   const seq = ++pickerState.reqSeq;
 
+  if (hasWarm) {
+    pickerState.loading = false;
+    pickerState.refreshing = true;
+    pickerState.data = pickerState.watchLaterCache;
+    pickerState.selectedByGroup = new Map([["watch_later", new Set()]]);
+  } else {
+    pickerState.loading = true;
+    pickerState.refreshing = false;
+    pickerState.data = null;
+    pickerState.selectedByGroup = new Map();
+  }
+
   modal.classList.add("open");
   renderPickerBody();
 
@@ -373,18 +386,33 @@ export async function openWatchLaterPicker(forceRefresh = false) {
     const data = await api(`/api/bilibili/watch-later?refresh=${forceRefresh ? "true" : "false"}`);
     if (seq !== pickerState.reqSeq || !pickerState.open) return;
 
+    const listEl = $("pickerList");
+    const prevScroll = hasWarm && listEl ? listEl.scrollTop : 0;
+    const prevSel = getSelectedSet("watch_later");
+    const items = data.groups?.[0]?.items || [];
+    const validKeys = new Set(items.map(itemKey));
+    const keptSel = new Set(Array.from(prevSel).filter((k) => validKeys.has(k)));
+
+    pickerState.watchLaterCache = data;
     pickerState.data = data;
     pickerState.loading = false;
+    pickerState.refreshing = false;
     pickerState.activeGroupKey = data.default_group || "watch_later";
-    pickerState.selectedByGroup.set(pickerState.activeGroupKey, new Set());
-    const items = data.groups?.[0]?.items || [];
+    pickerState.selectedByGroup.set(pickerState.activeGroupKey, keptSel);
     syncWatchLaterStateFromItems(items);
     renderPickerBody();
+    if (prevScroll > 0 && listEl) listEl.scrollTop = prevScroll;
   } catch (e) {
     if (seq !== pickerState.reqSeq) return;
     pickerState.loading = false;
-    closeEpisodePicker();
-    toast(e.message || "获取稍后再看失败");
+    pickerState.refreshing = false;
+    if (hasWarm) {
+      renderPickerBody();
+      toast(`后台刷新稍后再看失败：${e.message || "网络异常"}`);
+    } else {
+      closeEpisodePicker();
+      toast(e.message || "获取稍后再看失败");
+    }
   }
 }
 
@@ -503,6 +531,7 @@ export function initEpisodePicker({ onSubmitted, onWatchLaterChanged } = {}) {
       });
       group.total = group.items.length;
       sel.clear();
+      if (pickerState.watchLaterCache) pickerState.watchLaterCache = pickerState.data;
       syncWatchLaterStateFromItems(group.items);
 
       const okCnt = (res.removed || []).length;
