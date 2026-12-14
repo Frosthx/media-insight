@@ -131,14 +131,12 @@ async function refreshWatchLaterIds(forceRefresh = false) {
       state.watchLaterAidMap = new Map();
       state.watchLaterCount = null;
       syncWatchLaterUi();
-      if (state.selectedId) renderDetail();
       return;
     }
     state.watchLaterBvids = new Set(data.bvids || []);
     state.watchLaterAidMap = new Map(Object.entries(data.bvid_to_aid || {}));
     state.watchLaterCount = typeof data.count === "number" ? data.count : state.watchLaterBvids.size;
     syncWatchLaterUi();
-    if (state.selectedId) renderDetail();
   } catch (e) {
     if (!e.isAbort && !e.isAuth && !e.isNetwork) {
       // Non-fatal
@@ -463,12 +461,10 @@ function renderDetail(force = false) {
   const hasResult = Boolean(state.selectedResult && state.selectedResult.task.task_id === task.task_id);
   if (state.lastRenderedId !== task.task_id) state.detailTab = "report";
   const hasActiveEvents = isActive && !hasResult && state.selectedEvents.length > 0;
-  const inWatchLater = Boolean(task.bvid && state.watchLaterBvids.has(task.bvid));
   const detailKey = [
     task.task_id,
     task.status,
     task.archived ? "a1" : "a0",
-    inWatchLater ? "wl1" : "wl0",
     task.title || "",
     task.summary_path || "",
     task.transcript_source || "",
@@ -594,7 +590,6 @@ function renderDetail(force = false) {
         </div>
         <div class="detail-actions">
           ${hasResult ? '<button class="sm primary-outline" id="btnOpenChat" title="基于 Paseo 持久化会话继续追问这篇研报">✦ 追问</button>' : ""}
-          ${inWatchLater ? '<button class="sm" id="btnRemoveWatchLater" title="从 B 站稍后再看列表中移出该视频">移出稍后再看</button>' : ""}
           <button class="sm" id="btnRerun">重跑</button>
           ${isActive && !hasResult ? "" : '<button class="sm" id="btnEvents">日志</button>'}
           ${isActive
@@ -770,28 +765,6 @@ function renderDetail(force = false) {
     await api(`/api/tasks/${encodeURIComponent(task.task_id)}/cancel`, { method: "POST" });
     toast("已发送中止请求");
     await refreshAll();
-  });
-  bindAction("btnRemoveWatchLater", async () => {
-    if (!task.bvid) return;
-    const aid = state.watchLaterAidMap.get(task.bvid) || null;
-    const res = await api("/api/bilibili/watch-later/remove", {
-      method: "POST",
-      body: JSON.stringify({ bvid: task.bvid, aid }),
-    });
-    if ((res.removed || []).length) {
-      state.watchLaterBvids.delete(task.bvid);
-      state.watchLaterAidMap.delete(task.bvid);
-      state.watchLaterCount =
-        typeof res.remaining_count === "number"
-          ? res.remaining_count
-          : state.watchLaterBvids.size;
-      syncWatchLaterUi();
-      renderDetail(true);
-      toast("已从 B 站稍后再看移出");
-    } else {
-      const errMsg = res.failed?.[0]?.error || "移出失败";
-      toast(`移出稍后再看失败：${errMsg}`);
-    }
   });
   bindAction("btnArchive", async () => {
     await api(`/api/tasks/${encodeURIComponent(task.task_id)}/archive`, { method: "POST" });
@@ -1234,7 +1207,6 @@ async function init() {
     },
     onWatchLaterChanged: () => {
       syncWatchLaterUi();
-      if (state.selectedId) renderDetail();
     },
   });
   bindGlobalEvents();
