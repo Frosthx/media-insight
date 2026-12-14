@@ -216,8 +216,9 @@ function renderPickerBody() {
           if (ACTIVE_SET.has(ex.status)) {
             statusTag = '<span class="badge st-run">进行中</span>';
           } else if (ex.status === "SUCCEEDED") {
-            const sc = ex.value_score != null ? ` ★${ex.value_score}` : "";
-            statusTag = `<span class="badge st-ok">已总结${esc(sc)}</span>`;
+            const hasScore = ex.value_score !== null && ex.value_score !== undefined && ex.value_score !== "";
+            const scoreBadge = hasScore ? `<span class="badge st-run">★ ${esc(ex.value_score)}/10</span>` : "";
+            statusTag = `<span class="badge st-ok">已总结</span>${scoreBadge}`;
           } else if (ex.status === "FAILED" || ex.status === "TIMED_OUT") {
             statusTag = '<span class="badge st-err">上次失败</span>';
           }
