@@ -332,8 +332,91 @@ function updateSelectionAskBtn() {
   btn.classList.add("show");
 }
 
+const CHAT_WIDTH_KEY = "mi_chat_drawer_width";
+const CHAT_MIN_WIDTH = 380;
+const CHAT_DEFAULT_WIDTH = 520;
+const CHAT_MAX_CAP = 960;
+
+function clampChatDrawerWidth(raw) {
+  const maxW = Math.max(CHAT_MIN_WIDTH, Math.min(CHAT_MAX_CAP, Math.floor(window.innerWidth * 0.85)));
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return Math.min(CHAT_DEFAULT_WIDTH, maxW);
+  return Math.max(CHAT_MIN_WIDTH, Math.min(maxW, Math.round(num)));
+}
+
+function applyChatDrawerWidth(widthPx, persist = false) {
+  const drawer = $("chatDrawer");
+  if (!drawer) return;
+  const w = clampChatDrawerWidth(widthPx);
+  drawer.style.setProperty("--chat-drawer-w", `${w}px`);
+  if (persist) {
+    try {
+      localStorage.setItem(CHAT_WIDTH_KEY, String(w));
+    } catch {}
+  }
+}
+
+function initChatDrawerResize() {
+  const drawer = $("chatDrawer");
+  const handle = $("chatResizeHandle");
+  if (!drawer || !handle) return;
+
+  let saved = CHAT_DEFAULT_WIDTH;
+  try {
+    const raw = localStorage.getItem(CHAT_WIDTH_KEY);
+    if (raw) saved = Number(raw) || CHAT_DEFAULT_WIDTH;
+  } catch {}
+  applyChatDrawerWidth(saved, false);
+
+  let dragging = false;
+  let startX = 0;
+  let startWidth = saved;
+
+  handle.addEventListener("pointerdown", (ev) => {
+    if (window.innerWidth <= 860 || ev.button !== 0) return;
+    ev.preventDefault();
+    dragging = true;
+    startX = ev.clientX;
+    startWidth = drawer.getBoundingClientRect().width;
+    drawer.classList.add("resizing");
+    document.body.style.cursor = "ew-resize";
+    handle.setPointerCapture(ev.pointerId);
+  });
+
+  handle.addEventListener("pointermove", (ev) => {
+    if (!dragging) return;
+    const delta = startX - ev.clientX;
+    applyChatDrawerWidth(startWidth + delta, false);
+  });
+
+  const endResize = () => {
+    if (!dragging) return;
+    dragging = false;
+    drawer.classList.remove("resizing");
+    document.body.style.cursor = "";
+    applyChatDrawerWidth(drawer.getBoundingClientRect().width, true);
+  };
+  handle.addEventListener("pointerup", endResize);
+  handle.addEventListener("pointercancel", endResize);
+  handle.addEventListener("dblclick", () => {
+    if (window.innerWidth <= 860) return;
+    applyChatDrawerWidth(CHAT_DEFAULT_WIDTH, true);
+  });
+
+  window.addEventListener("resize", () => {
+    if (window.innerWidth > 860) {
+      let cur = CHAT_DEFAULT_WIDTH;
+      try {
+        cur = Number(localStorage.getItem(CHAT_WIDTH_KEY)) || CHAT_DEFAULT_WIDTH;
+      } catch {}
+      applyChatDrawerWidth(cur, false);
+    }
+  });
+}
+
 export function initTaskChat({ getCurrentTask } = {}) {
   chatState.getCurrentTask = getCurrentTask || null;
+  initChatDrawerResize();
 
   $("btnChatClose")?.addEventListener("click", closeTaskChat);
   $("chatBackdrop")?.addEventListener("click", closeTaskChat);

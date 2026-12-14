@@ -1,5 +1,5 @@
 // App-shell Service Worker for Media Insight PWA (bypasses /api/*, caches static assets).
-const CACHE_NAME = "media-insight-shell-v13";
+const CACHE_NAME = "media-insight-shell-v14";
 const PRECACHE_URLS = [
   "/manifest.json",
   "/icon-192.png",
