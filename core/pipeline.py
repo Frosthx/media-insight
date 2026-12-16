@@ -450,6 +450,8 @@ def run_media_pipeline(
                         cookies_from_browser=config.cookies_from_browser,
                         cache_dir=config.media_cache_dir,
                         progress_cb=lambda msg: tracker.emit(stage="asr", event_type="progress", detail=msg),
+                        is_canceled=hooks.is_canceled,
+                        on_pid=tracker.set_pid,
                     )
 
                 def _run_ocr_scan() -> tuple[list[dict[str, Any]], dict[str, Any]]:

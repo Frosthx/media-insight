@@ -26,6 +26,8 @@ class BaseASRProvider(ABC):
         cookies_from_browser: Optional[str] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
         cache_dir: Optional[Path] = None,
+        is_canceled: Optional[Callable[[], bool]] = None,
+        on_pid: Optional[Callable[[Optional[int]], None]] = None,
     ) -> tuple[Path, dict[str, Any]]:
         """Acquire cached audio and return (srt_path, stats_dict)."""
 
@@ -44,6 +46,8 @@ class UnimplementedASRProvider(BaseASRProvider):
         cookies_from_browser: Optional[str] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
         cache_dir: Optional[Path] = None,
+        is_canceled: Optional[Callable[[], bool]] = None,
+        on_pid: Optional[Callable[[Optional[int]], None]] = None,
     ) -> tuple[Path, dict[str, Any]]:
         bvid = metadata.get("bvid", "unknown")
         raise ASRNotImplementedError(
@@ -69,6 +73,8 @@ class MlxWhisperASRProvider(BaseASRProvider):
         cookies_from_browser: Optional[str] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
         cache_dir: Optional[Path] = None,
+        is_canceled: Optional[Callable[[], bool]] = None,
+        on_pid: Optional[Callable[[Optional[int]], None]] = None,
     ) -> tuple[Path, dict[str, Any]]:
         from core.media_cache import hold_media_lease, media_cache_key
         from core.transcribers.mlx_asr import (
@@ -102,6 +108,8 @@ class MlxWhisperASRProvider(BaseASRProvider):
                 initial_prompt=initial_prompt,
                 duration_seconds=metadata.get("duration_seconds"),
                 progress_cb=progress_cb,
+                is_canceled=is_canceled,
+                on_pid=on_pid,
             )
             stats["audio_cache_hit"] = cache_hit
             return srt_path, stats

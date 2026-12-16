@@ -119,3 +119,52 @@ def test_config_handles_blank_numeric_env_vars(monkeypatch) -> None:
     assert settings.port == 8787
     assert settings.timeout == 600
     assert settings.media_ttl_days == 3.0
+
+
+def test_mlx_asr_runs_in_isolated_subprocess_and_supports_cancel(tmp_path: Path, monkeypatch) -> None:
+    import sys
+    from core.transcribers import mlx_asr
+
+    audio = tmp_path / "sample.wav"
+    audio.write_bytes(b"RIFF0000WAVE")
+
+    seen_pids: list[int | None] = []
+
+    def _fake_subproc(
+        *,
+        audio_path: Path,
+        model_repo: str,
+        language: str | None,
+        initial_prompt: str | None,
+        duration_seconds: float | None = None,
+        is_canceled=None,
+        on_pid=None,
+    ):
+        assert audio_path == audio
+        assert "mlx_whisper" not in sys.modules
+        if on_pid:
+            on_pid(424242)
+            on_pid(None)
+        return {
+            "language": "zh",
+            "segments": [
+                {"start": 0.0, "end": 2.5, "text": "隔离进程测试字幕", "no_speech_prob": 0.05, "compression_ratio": 1.1}
+            ],
+        }
+
+    monkeypatch.setattr(mlx_asr, "ensure_ffmpeg", lambda: "/opt/homebrew/bin/ffmpeg")
+    monkeypatch.setattr(mlx_asr, "_ensure_hf_endpoint", lambda _m: None)
+    monkeypatch.setattr(mlx_asr, "_run_mlx_transcribe_subprocess", _fake_subproc)
+
+    t = mlx_asr.MlxWhisperTranscriber(model_repo="mlx-community/whisper-large-v3-turbo")
+    srt_path, stats = t.transcribe_with_stats(
+        audio_path=audio,
+        output_dir=tmp_path,
+        language="zh",
+        on_pid=seen_pids.append,
+    )
+    assert seen_pids == [424242, None]
+    assert srt_path.is_file()
+    assert "隔离进程测试字幕" in srt_path.read_text(encoding="utf-8")
+    assert stats["segments"] == 1
+    assert "mlx_whisper" not in sys.modules

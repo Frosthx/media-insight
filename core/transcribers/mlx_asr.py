@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import importlib.util
+import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -18,6 +22,7 @@ from core.media_cache import default_media_cache_dir, get_or_download_media, med
 from .base import Transcriber
 
 _MLX_TRANSCRIBE_LOCK = threading.Lock()
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 DEFAULT_ASR_MODEL = os.getenv(
     "MEDIA_INSIGHT_ASR_MODEL",
@@ -211,6 +216,139 @@ def download_audio_for_asr(
     )
 
 
+def _terminate_proc_group(proc: subprocess.Popen[str], grace_seconds: float = 2.0) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.terminate()
+        except OSError:
+            return
+    deadline = time.monotonic() + grace_seconds
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return
+        time.sleep(0.1)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _run_mlx_transcribe_subprocess(
+    audio_path: Path,
+    model_repo: str,
+    language: Optional[str],
+    initial_prompt: Optional[str],
+    duration_seconds: Optional[float] = None,
+    is_canceled: Optional[Callable[[], bool]] = None,
+    on_pid: Optional[Callable[[Optional[int]], None]] = None,
+) -> dict[str, Any]:
+    """Run mlx_whisper.transcribe in an isolated short-lived subprocess so macOS
+    reclaims 100% of Metal IOAccelerator VRAM when transcription finishes."""
+    if importlib.util.find_spec("mlx_whisper") is None:
+        raise RuntimeError(
+            "未安装 mlx-whisper，无法运行本地 Apple Silicon ASR。请在项目根目录执行: uv add mlx-whisper"
+        )
+
+    req_path: Optional[Path] = None
+    res_path: Optional[Path] = None
+    proc: Optional[subprocess.Popen[str]] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix="mi_asr_req_",
+            suffix=".json",
+            delete=False,
+        ) as req_f:
+            json.dump(
+                {
+                    "audio_path": str(audio_path.resolve()),
+                    "model_repo": model_repo,
+                    "language": language,
+                    "initial_prompt": initial_prompt,
+                },
+                req_f,
+                ensure_ascii=False,
+            )
+            req_path = Path(req_f.name)
+
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix="mi_asr_res_",
+            suffix=".json",
+            delete=False,
+        ) as res_f:
+            res_path = Path(res_f.name)
+
+        worker_env = dict(os.environ)
+        existing_py = worker_env.get("PYTHONPATH", "")
+        py_parts = [p for p in existing_py.split(os.pathsep) if p]
+        root_str = str(_PROJECT_ROOT)
+        if root_str not in py_parts:
+            py_parts.insert(0, root_str)
+        worker_env["PYTHONPATH"] = os.pathsep.join(py_parts)
+
+        cmd = [
+            sys.executable,
+            "-m",
+            "core.transcribers.mlx_asr",
+            "--worker",
+            str(req_path),
+            str(res_path),
+        ]
+        timeout_sec = max(900.0, min(3600.0, float(duration_seconds or 0.0) * 2.0 + 300.0))
+        start_mono = time.monotonic()
+
+        proc = subprocess.Popen(
+            cmd,
+            cwd=root_str,
+            env=worker_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        if on_pid is not None:
+            on_pid(proc.pid)
+
+        while True:
+            if is_canceled and is_canceled():
+                _terminate_proc_group(proc)
+                raise RuntimeError("用户已中止本地 ASR 任务")
+            try:
+                proc.wait(timeout=0.4)
+                break
+            except subprocess.TimeoutExpired:
+                if (time.monotonic() - start_mono) >= timeout_sec:
+                    _terminate_proc_group(proc)
+                    raise RuntimeError(f"本地 ASR 子进程超时 (>{int(timeout_sec)}s)")
+
+        stdout_text, stderr_text = proc.communicate(timeout=5)
+        if proc.returncode != 0:
+            err = (stderr_text or stdout_text or "").strip()
+            raise RuntimeError(f"本地 ASR 子进程失败 (exit={proc.returncode}): {err[-600:]}")
+
+        if not res_path.is_file() or res_path.stat().st_size == 0:
+            raise RuntimeError("本地 ASR 子进程未输出有效结果文件。")
+        return json.loads(res_path.read_text(encoding="utf-8"))
+    finally:
+        if on_pid is not None:
+            on_pid(None)
+        if proc is not None and proc.poll() is None:
+            _terminate_proc_group(proc)
+        if req_path is not None:
+            req_path.unlink(missing_ok=True)
+        if res_path is not None:
+            res_path.unlink(missing_ok=True)
+
+
 class MlxWhisperTranscriber(Transcriber):
     """Apple Silicon MLX Whisper transcriber outputting standard .srt files."""
 
@@ -246,43 +384,26 @@ class MlxWhisperTranscriber(Transcriber):
         initial_prompt: Optional[str] = None,
         duration_seconds: Optional[float] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
+        is_canceled: Optional[Callable[[], bool]] = None,
+        on_pid: Optional[Callable[[Optional[int]], None]] = None,
     ) -> tuple[Path, dict[str, Any]]:
         ensure_ffmpeg()
         _ensure_hf_endpoint(self.model_repo)
-        try:
-            import mlx_whisper  # type: ignore[import-untyped]
-        except ImportError as exc:
-            raise RuntimeError(
-                "未安装 mlx-whisper，无法运行本地 Apple Silicon ASR。请在项目根目录执行: uv add mlx-whisper"
-            ) from exc
 
         t0 = time.monotonic()
         if progress_cb:
             progress_cb(f"正在使用 {self.model_repo.split('/')[-1]} 进行本地语音识别...")
 
-        kwargs: dict[str, Any] = {
-            "path_or_hf_repo": self.model_repo,
-            "condition_on_previous_text": False,
-            "verbose": False,
-        }
-        if language and language.lower() != "auto":
-            kwargs["language"] = language
-        if initial_prompt:
-            kwargs["initial_prompt"] = initial_prompt
-
         with _MLX_TRANSCRIBE_LOCK:
-            try:
-                result = mlx_whisper.transcribe(str(audio_path), **kwargs)
-            finally:
-                try:
-                    import mlx.core as mx  # type: ignore[import-untyped]
-
-                    if hasattr(mx, "clear_cache"):
-                        mx.clear_cache()
-                    elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
-                        mx.metal.clear_cache()
-                except Exception:  # noqa: BLE001
-                    pass
+            result = _run_mlx_transcribe_subprocess(
+                audio_path=audio_path,
+                model_repo=self.model_repo,
+                language=language,
+                initial_prompt=initial_prompt,
+                duration_seconds=duration_seconds,
+                is_canceled=is_canceled,
+                on_pid=on_pid,
+            )
         segments = result.get("segments") or []
 
         srt_entries: list[str] = []
@@ -339,3 +460,55 @@ class MlxWhisperTranscriber(Transcriber):
             "elapsed_seconds": elapsed,
         }
         return srt_path, stats
+
+
+def _worker_main(req_file: Path, res_file: Path) -> int:
+    """Isolated worker entrypoint executed in a short-lived subprocess."""
+    ensure_brew_in_path()
+    req = json.loads(req_file.read_text(encoding="utf-8"))
+    model_repo = str(req.get("model_repo") or DEFAULT_ASR_MODEL).strip()
+    _ensure_hf_endpoint(model_repo)
+
+    import mlx_whisper  # type: ignore[import-untyped]
+
+    kwargs: dict[str, Any] = {
+        "path_or_hf_repo": model_repo,
+        "condition_on_previous_text": False,
+        "verbose": False,
+    }
+    language = req.get("language")
+    if isinstance(language, str) and language.strip() and language.strip().lower() != "auto":
+        kwargs["language"] = language.strip()
+    initial_prompt = req.get("initial_prompt")
+    if isinstance(initial_prompt, str) and initial_prompt.strip():
+        kwargs["initial_prompt"] = initial_prompt
+
+    result = mlx_whisper.transcribe(str(req["audio_path"]), **kwargs)
+    slim_segments = [
+        {
+            "start": s.get("start"),
+            "end": s.get("end"),
+            "text": s.get("text"),
+            "no_speech_prob": s.get("no_speech_prob"),
+            "compression_ratio": s.get("compression_ratio"),
+        }
+        for s in (result.get("segments") or [])
+        if isinstance(s, dict)
+    ]
+    res_file.write_text(
+        json.dumps(
+            {
+                "language": str(result.get("language") or ""),
+                "segments": slim_segments,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--worker":
+        raise SystemExit(_worker_main(Path(sys.argv[2]), Path(sys.argv[3])))
+    raise SystemExit("Usage: python -m core.transcribers.mlx_asr --worker <req.json> <res.json>")
