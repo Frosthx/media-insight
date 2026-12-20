@@ -316,19 +316,30 @@ function updateSelectionAskBtn() {
   dock?.classList.remove("show");
   document.body.classList.remove("sel-dock-open");
   if (!btn) return;
-  const rect = range.getBoundingClientRect();
-  if (!rect || (rect.width === 0 && rect.height === 0)) {
+  const rects = Array.from(range.getClientRects()).filter((r) => r.width > 1 && r.height > 1);
+  const fallbackRect = range.getBoundingClientRect();
+  const firstRect = rects[0] || fallbackRect;
+  const lastRect = rects[rects.length - 1] || fallbackRect;
+  if (!firstRect || (firstRect.width === 0 && firstRect.height === 0)) {
     hideSelectionAskBtn();
     return;
   }
 
-  const btnW = 104;
-  const left = Math.max(12, Math.min(window.innerWidth - btnW - 12, rect.left + rect.width / 2 - btnW / 2));
-  const preferTop = rect.top > 96;
-  const top = preferTop ? rect.top - 42 : Math.min(window.innerHeight - 54, rect.bottom + 10);
+  const btnW = btn.offsetWidth || 92;
+  const btnH = btn.offsetHeight || 30;
+  const preferTop = firstRect.top > 104;
+  const anchorRect = preferTop ? firstRect : lastRect;
+  const anchorCenterX = anchorRect.left + anchorRect.width / 2;
+  const left = Math.max(12, Math.min(window.innerWidth - btnW - 12, anchorCenterX - btnW / 2));
+  const top = preferTop
+    ? Math.max(58, anchorRect.top - btnH - 10)
+    : Math.min(window.innerHeight - btnH - 12, anchorRect.bottom + 10);
+  const arrowLeft = Math.max(14, Math.min(btnW - 14, anchorCenterX - left));
 
+  btn.classList.toggle("below", !preferTop);
   btn.style.left = `${Math.round(left)}px`;
   btn.style.top = `${Math.round(top)}px`;
+  btn.style.setProperty("--arrow-left", `${Math.round(arrowLeft)}px`);
   btn.classList.add("show");
 }
 
@@ -516,19 +527,67 @@ export function initTaskChat({ getCurrentTask } = {}) {
   $("btnSelAskDock")?.addEventListener("pointerdown", triggerSelectionAsk);
 
   let selTimer = null;
-  const scheduleSelCheck = () => {
+  let isMouseSelecting = false;
+  const scheduleSelCheck = (delay = 100) => {
     clearTimeout(selTimer);
-    selTimer = setTimeout(updateSelectionAskBtn, 140);
+    selTimer = setTimeout(updateSelectionAskBtn, delay);
   };
-  document.addEventListener("selectionchange", scheduleSelCheck);
-  document.addEventListener("mouseup", scheduleSelCheck);
-  document.addEventListener("touchend", scheduleSelCheck);
+  const triggerImmediateSelCheck = () => {
+    clearTimeout(selTimer);
+    requestAnimationFrame(updateSelectionAskBtn);
+  };
+
+  document.addEventListener("mousedown", (ev) => {
+    if (ev.target.closest?.("#selAskBtn, #selAskDock")) return;
+    clearTimeout(selTimer);
+    hideSelectionAskBtn();
+    if (!isMobileSelectionUi() && ev.button === 0) {
+      isMouseSelecting = true;
+    }
+  });
+
+  document.addEventListener("mouseup", () => {
+    if (isMobileSelectionUi()) return;
+    if (isMouseSelecting) {
+      isMouseSelecting = false;
+      triggerImmediateSelCheck();
+    }
+  });
+
+  document.addEventListener("dblclick", () => {
+    if (!isMobileSelectionUi()) triggerImmediateSelCheck();
+  });
+
+  document.addEventListener("selectionchange", () => {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      clearTimeout(selTimer);
+      hideSelectionAskBtn();
+      return;
+    }
+    // Keep desktop quiet while actively dragging with mouse; show crisply on mouseup
+    if (!isMobileSelectionUi() && isMouseSelecting) return;
+    scheduleSelCheck(isMobileSelectionUi() ? 100 : 120);
+  });
+
+  document.addEventListener("touchend", () => {
+    if (isMobileSelectionUi()) scheduleSelCheck(80);
+  });
+
+  window.addEventListener("blur", () => {
+    isMouseSelecting = false;
+    clearTimeout(selTimer);
+    hideSelectionAskBtn();
+  });
   window.addEventListener(
     "scroll",
     () => {
       // Desktop floating pill tracks absolute viewport rect so hide on scroll;
       // mobile bottom dock stays anchored safely while user adjusts selection.
-      if (!isMobileSelectionUi()) hideSelectionAskBtn();
+      if (!isMobileSelectionUi()) {
+        clearTimeout(selTimer);
+        hideSelectionAskBtn();
+      }
     },
     { passive: true, capture: true }
   );
