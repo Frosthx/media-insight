@@ -21,15 +21,19 @@ from core.sources.bilibili_fetcher import (
     fetch_metadata,
     normalize_source,
 )
+from core.media_cache import hold_media_lease, media_cache_key
 from core.tracker import TaskTracker
 from core.transcribers import (
     ASRNotImplementedError,
     build_ocr_notes_from_frames,
     combine_transcript_source,
     detect_subtitle_source,
+    download_video_for_ocr,
+    extract_hardsub_transcript,
     extract_video_ocr,
     get_asr_provider,
     infer_transcript_source,
+    probe_video_hardsub,
     scan_video_ocr_raw,
 )
 from core.writer import (
@@ -165,6 +169,113 @@ def _run_ocr_step(
     except Exception as exc:  # noqa: BLE001
         logger.warning("%s OCR skipped: %s", run_label, exc)
         tracker.emit(stage="ocr", event_type="warning", detail=f"{skip_warning_prefix}: {exc}")
+        return None
+
+
+def _try_hardsub_fast_track(
+    *,
+    metadata: dict[str, Any],
+    duration_sec: float,
+    task_dir: Path,
+    timestamp_interval: int,
+    config: PipelineConfig,
+    tracker: TaskTracker,
+    hooks: PipelineHooks,
+    run_label: str,
+) -> Optional[Path]:
+    """Probe bottom 24% subtitle band (~2s); if continuous Chinese hardsubs exist, run fast-track OCR."""
+    if duration_sec < 90.0:
+        return None
+    cache_key = media_cache_key(
+        bvid=metadata.get("bvid"),
+        part=int(metadata.get("part") or 1),
+        fallback_url=metadata["base_url"],
+    )
+    try:
+        with hold_media_lease(cache_key):
+            tracker.set_stage(
+                "ocr",
+                "EXTRACTING_OCR",
+                detail="无平台字幕，正在获取低清视频流并检测画面硬字幕...",
+            )
+            video_path, cache_hit = download_video_for_ocr(
+                url=metadata["base_url"],
+                task_dir=task_dir,
+                cookies=config.cookies_file,
+                cookies_from_browser=config.cookies_from_browser,
+                cache_dir=config.media_cache_dir,
+                bvid=metadata.get("bvid"),
+                part=int(metadata.get("part") or 1),
+            )
+            probe = probe_video_hardsub(
+                video_path=video_path,
+                duration_seconds=duration_sec,
+                task_dir=task_dir,
+                is_canceled=hooks.is_canceled,
+            )
+            if not probe.get("has_hardsub"):
+                tracker.emit(
+                    stage="ocr",
+                    event_type="progress",
+                    detail=(
+                        f"硬字幕探针未命中连续字幕（{probe.get('hits', 0)}/{probe.get('anchors', probe.get('samples', 0))} 采样点，"
+                        f"耗时 {probe.get('elapsed_seconds', 0)}s），采用本地 ASR + 全画面 OCR"
+                    ),
+                    data=probe,
+                )
+                return None
+
+            tracker.emit(
+                stage="ocr",
+                event_type="progress",
+                detail=(
+                    f"探针命中全片硬字幕（{probe['hits']}/{probe.get('anchors', probe['samples'])} 采样点，"
+                    f"命中率 {int(round(probe['hit_ratio'] * 100))}%），"
+                    "启用底部字幕带极速 OCR 快轨（跳过本地 ASR）"
+                ),
+                data=probe,
+            )
+            hs_path, hs_stats = extract_hardsub_transcript(
+                video_path=video_path,
+                task_dir=task_dir,
+                interval_sec=1.5,
+                timestamp_interval=timestamp_interval,
+                progress_cb=lambda msg: tracker.emit(stage="ocr", event_type="progress", detail=msg),
+                is_canceled=hooks.is_canceled,
+            )
+            min_expected_chars = max(120, int((duration_sec / 60.0) * 50))
+            if hs_stats["char_count"] >= min_expected_chars and hs_stats["entries"] >= 10:
+                tracker.set_artifact("transcript", hs_path)
+                cache_note = "（命中视频缓存）" if cache_hit else ""
+                tracker.emit(
+                    stage="ocr",
+                    event_type="stage_done",
+                    detail=(
+                        f"硬字幕快轨完成{cache_note}（{hs_stats['entries']} 条 / "
+                        f"{hs_stats['char_count']} 字 / 跳过本地 ASR / 耗时 {hs_stats['elapsed_seconds']}s）"
+                    ),
+                    data=hs_stats,
+                )
+                return hs_path
+
+            tracker.emit(
+                stage="ocr",
+                event_type="warning",
+                detail=(
+                    f"硬字幕快轨有效字数偏低（{hs_stats['char_count']} 字），"
+                    "自动退化为本地 ASR + 全画面 OCR"
+                ),
+            )
+            return None
+    except Exception as exc:  # noqa: BLE001
+        if hooks.is_canceled():
+            raise
+        logger.warning("%s hardsub fast-track probe skipped, falling back to ASR+OCR: %s", run_label, exc)
+        tracker.emit(
+            stage="ocr",
+            event_type="warning",
+            detail=f"硬字幕快轨探测跳过，退化为本地 ASR + 全画面 OCR: {exc}",
+        )
         return None
 
 
@@ -371,7 +482,9 @@ def run_media_pipeline(
     if req.reuse_transcript and transcript_path.is_file() and transcript_path.stat().st_size > 0:
         tracker.set_artifact("transcript", transcript_path)
         inferred = infer_transcript_source(task_dir, explicit=metadata.get("transcript_source"))
-        base_source = inferred.replace("+ocr", "") if inferred != "ocr_only" else ""
+        base_source = inferred.replace("+ocr", "") if inferred not in {"ocr_only", "hardsub_ocr"} else inferred
+        if base_source == "ocr_only":
+            base_source = ""
         if ocr_notes_path.is_file() and ocr_notes_path.stat().st_size > 0:
             used_ocr = True
             tracker.set_artifact("ocr_notes", ocr_notes_path)
@@ -430,156 +543,174 @@ def run_media_pipeline(
                     used_ocr = ocr_path is not None
             else:
                 run_parallel_ocr = explicit_ocr or ocr_allowed_by_duration
-                tracker.set_stage(
-                    "asr",
-                    "TRANSCRIBING",
-                    detail=(
-                        "无平台字幕，并行启动本地 ASR 与画面 OCR..."
-                        if run_parallel_ocr
-                        else "无平台字幕，正在下载音频并运行本地 ASR..."
-                    ),
-                )
-                asr_provider = get_asr_provider(req.asr_provider)
-
-                def _run_asr() -> tuple[Path, dict[str, Any]]:
-                    return asr_provider.transcribe(
-                        url=metadata["base_url"],
-                        task_dir=task_dir,
+                hardsub_path = (
+                    _try_hardsub_fast_track(
                         metadata=metadata,
-                        cookies=config.cookies_file,
-                        cookies_from_browser=config.cookies_from_browser,
-                        cache_dir=config.media_cache_dir,
-                        progress_cb=lambda msg: tracker.emit(stage="asr", event_type="progress", detail=msg),
-                        live_progress_cb=lambda detail: _emit_progress(progress_detail=detail),
-                        is_canceled=hooks.is_canceled,
-                        on_pid=tracker.set_pid,
-                    )
-
-                def _run_ocr_scan() -> tuple[list[dict[str, Any]], dict[str, Any]]:
-                    return scan_video_ocr_raw(
-                        url=metadata["base_url"],
+                        duration_sec=duration_sec,
                         task_dir=task_dir,
-                        cookies=config.cookies_file,
-                        cookies_from_browser=config.cookies_from_browser,
-                        cache_dir=config.media_cache_dir,
-                        bvid=metadata.get("bvid"),
-                        part=int(metadata.get("part") or 1),
-                        progress_cb=lambda msg: tracker.emit(stage="ocr", event_type="progress", detail=msg),
-                    )
-
-                ocr_frames: Optional[list[dict[str, Any]]] = None
-                ocr_scan_meta: Optional[dict[str, Any]] = None
-                ocr_error: Optional[Exception] = None
-                asr_error: Optional[Exception] = None
-                asr_result: Optional[tuple[Path, dict[str, Any]]] = None
-
-                if run_parallel_ocr:
-                    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="dual-track") as pool:
-                        fut_asr = pool.submit(_run_asr)
-                        fut_ocr = pool.submit(_run_ocr_scan)
-                        try:
-                            asr_result = fut_asr.result()
-                        except Exception as exc:  # noqa: BLE001
-                            asr_error = exc
-                        try:
-                            ocr_frames, ocr_scan_meta = fut_ocr.result()
-                        except Exception as exc:  # noqa: BLE001
-                            ocr_error = exc
-                else:
-                    try:
-                        asr_result = _run_asr()
-                    except Exception as exc:  # noqa: BLE001
-                        asr_error = exc
-
-                if asr_result is not None:
-                    srt_path, asr_stats = asr_result
-                    base_source = "local_asr"
-                    tracker.set_artifact("raw_subtitle", srt_path)
-                    cache_note = "（命中音频缓存）" if asr_stats.get("audio_cache_hit") else ""
-                    tracker.emit(
-                        stage="asr",
-                        event_type="stage_done",
-                        detail=(
-                            f"本地 ASR 完成{cache_note}（{asr_stats['segments']} 段 / "
-                            f"{asr_stats['char_count']} 字 / 耗时 {asr_stats['elapsed_seconds']}s）"
-                        ),
-                        data=asr_stats,
-                    )
-                    if srt_path.is_file() and srt_path.stat().st_size > 0:
-                        tracker.set_stage("clean_sub", "CLEANING", detail=f"正在清洗字幕 ({srt_path.name})...")
-                        cleaned_text, stats = clean_subtitle_file(
-                            srt_path, timestamp_interval=req.timestamp_interval
-                        )
-                        transcript_path.write_text(cleaned_text, encoding="utf-8")
-                        tracker.set_artifact("transcript", transcript_path)
-                        tracker.emit(
-                            stage="clean_sub",
-                            event_type="stage_done",
-                            detail=f"字幕清洗完成（{stats['blocks']} 段 / {stats['char_count']} 字）",
-                            data=stats,
-                        )
-                    else:
-                        transcript_path.write_text("", encoding="utf-8")
-                        base_source = ""
-                elif ocr_frames is None:
-                    raise asr_error or RuntimeError("本地 ASR 与画面 OCR 均失败")
-                else:
-                    logger.warning("%s ASR failed, falling back to OCR-only: %s", run_label, asr_error)
-                    tracker.emit(stage="asr", event_type="warning", detail=f"本地 ASR 失败，回退为画面 OCR: {asr_error}")
-                    transcript_path.write_text("", encoding="utf-8")
-                    base_source = ""
-
-                has_usable_transcript = (
-                    transcript_path.is_file()
-                    and len(transcript_path.read_text(encoding="utf-8", errors="replace").strip()) >= 80
-                )
-                if ocr_frames is not None:
-                    ocr_path, ocr_stats = build_ocr_notes_from_frames(
-                        frame_results=ocr_frames,
-                        task_dir=task_dir,
-                        transcript_path=transcript_path if has_usable_transcript else None,
-                        interval_sec=float((ocr_scan_meta or {}).get("interval_sec") or 2.0),
-                        scan_meta=ocr_scan_meta,
-                    )
-                    tracker.set_artifact("ocr_notes", ocr_path)
-                    used_ocr = True
-                    v_note = "（命中缓存）" if ocr_stats.get("video_cache_hit") else ""
-                    tracker.emit(
-                        stage="ocr",
-                        event_type="stage_done",
-                        detail=(
-                            f"画面 OCR 完成{v_note}（识别 {ocr_stats['ocr_scanned_frames']}/{ocr_stats['total_frames']} 帧，"
-                            f"提取 {ocr_stats['kept_entries']} 条增量文字，耗时 {ocr_stats['elapsed_seconds']}s）"
-                        ),
-                        data=ocr_stats,
-                    )
-                    if not has_usable_transcript:
-                        full_bottom = task_dir / "ocr_bottom_full.txt"
-                        fallback_src = full_bottom if (full_bottom.is_file() and full_bottom.stat().st_size > 40) else ocr_path
-                        transcript_path.write_text(fallback_src.read_text(encoding="utf-8"), encoding="utf-8")
-                        tracker.set_artifact("transcript", transcript_path)
-                        base_source = ""
-                elif ocr_error is not None:
-                    logger.warning("%s parallel OCR skipped after error: %s", run_label, ocr_error)
-                    tracker.emit(stage="ocr", event_type="warning", detail=f"画面 OCR 跳过，继续使用本地 ASR: {ocr_error}")
-                elif not has_usable_transcript and not req.disable_ocr:
-                    ocr_path = _run_ocr_step(
-                        metadata=metadata,
-                        task_dir=task_dir,
-                        transcript_path=None,
+                        timestamp_interval=req.timestamp_interval,
                         config=config,
                         tracker=tracker,
-                        stage_detail="检测到人声极少，回退启用画面 OCR...",
-                        skip_warning_prefix="画面 OCR 跳过",
+                        hooks=hooks,
                         run_label=run_label,
                     )
-                    if ocr_path is not None:
-                        used_ocr = True
-                        full_bottom = task_dir / "ocr_bottom_full.txt"
-                        fallback_src = full_bottom if (full_bottom.is_file() and full_bottom.stat().st_size > 40) else ocr_path
-                        transcript_path.write_text(fallback_src.read_text(encoding="utf-8"), encoding="utf-8")
-                        tracker.set_artifact("transcript", transcript_path)
+                    if (run_parallel_ocr and not req.disable_ocr)
+                    else None
+                )
+                if hardsub_path is not None:
+                    base_source = "hardsub_ocr"
+                    used_ocr = False
+                else:
+                    tracker.set_stage(
+                        "asr",
+                        "TRANSCRIBING",
+                        detail=(
+                            "无平台字幕，并行启动本地 ASR 与画面 OCR..."
+                            if run_parallel_ocr
+                            else "无平台字幕，正在下载音频并运行本地 ASR..."
+                        ),
+                    )
+                    asr_provider = get_asr_provider(req.asr_provider)
+
+                    def _run_asr() -> tuple[Path, dict[str, Any]]:
+                        return asr_provider.transcribe(
+                            url=metadata["base_url"],
+                            task_dir=task_dir,
+                            metadata=metadata,
+                            cookies=config.cookies_file,
+                            cookies_from_browser=config.cookies_from_browser,
+                            cache_dir=config.media_cache_dir,
+                            progress_cb=lambda msg: tracker.emit(stage="asr", event_type="progress", detail=msg),
+                            live_progress_cb=lambda detail: _emit_progress(progress_detail=detail),
+                            is_canceled=hooks.is_canceled,
+                            on_pid=tracker.set_pid,
+                        )
+
+                    def _run_ocr_scan() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+                        return scan_video_ocr_raw(
+                            url=metadata["base_url"],
+                            task_dir=task_dir,
+                            cookies=config.cookies_file,
+                            cookies_from_browser=config.cookies_from_browser,
+                            cache_dir=config.media_cache_dir,
+                            bvid=metadata.get("bvid"),
+                            part=int(metadata.get("part") or 1),
+                            progress_cb=lambda msg: tracker.emit(stage="ocr", event_type="progress", detail=msg),
+                        )
+
+                    ocr_frames: Optional[list[dict[str, Any]]] = None
+                    ocr_scan_meta: Optional[dict[str, Any]] = None
+                    ocr_error: Optional[Exception] = None
+                    asr_error: Optional[Exception] = None
+                    asr_result: Optional[tuple[Path, dict[str, Any]]] = None
+
+                    if run_parallel_ocr:
+                        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="dual-track") as pool:
+                            fut_asr = pool.submit(_run_asr)
+                            fut_ocr = pool.submit(_run_ocr_scan)
+                            try:
+                                asr_result = fut_asr.result()
+                            except Exception as exc:  # noqa: BLE001
+                                asr_error = exc
+                            try:
+                                ocr_frames, ocr_scan_meta = fut_ocr.result()
+                            except Exception as exc:  # noqa: BLE001
+                                ocr_error = exc
+                    else:
+                        try:
+                            asr_result = _run_asr()
+                        except Exception as exc:  # noqa: BLE001
+                            asr_error = exc
+
+                    if asr_result is not None:
+                        srt_path, asr_stats = asr_result
+                        base_source = "local_asr"
+                        tracker.set_artifact("raw_subtitle", srt_path)
+                        cache_note = "（命中音频缓存）" if asr_stats.get("audio_cache_hit") else ""
+                        tracker.emit(
+                            stage="asr",
+                            event_type="stage_done",
+                            detail=(
+                                f"本地 ASR 完成{cache_note}（{asr_stats['segments']} 段 / "
+                                f"{asr_stats['char_count']} 字 / 耗时 {asr_stats['elapsed_seconds']}s）"
+                            ),
+                            data=asr_stats,
+                        )
+                        if srt_path.is_file() and srt_path.stat().st_size > 0:
+                            tracker.set_stage("clean_sub", "CLEANING", detail=f"正在清洗字幕 ({srt_path.name})...")
+                            cleaned_text, stats = clean_subtitle_file(
+                                srt_path, timestamp_interval=req.timestamp_interval
+                            )
+                            transcript_path.write_text(cleaned_text, encoding="utf-8")
+                            tracker.set_artifact("transcript", transcript_path)
+                            tracker.emit(
+                                stage="clean_sub",
+                                event_type="stage_done",
+                                detail=f"字幕清洗完成（{stats['blocks']} 段 / {stats['char_count']} 字）",
+                                data=stats,
+                            )
+                        else:
+                            transcript_path.write_text("", encoding="utf-8")
+                            base_source = ""
+                    elif ocr_frames is None:
+                        raise asr_error or RuntimeError("本地 ASR 与画面 OCR 均失败")
+                    else:
+                        logger.warning("%s ASR failed, falling back to OCR-only: %s", run_label, asr_error)
+                        tracker.emit(stage="asr", event_type="warning", detail=f"本地 ASR 失败，回退为画面 OCR: {asr_error}")
+                        transcript_path.write_text("", encoding="utf-8")
                         base_source = ""
+
+                    has_usable_transcript = (
+                        transcript_path.is_file()
+                        and len(transcript_path.read_text(encoding="utf-8", errors="replace").strip()) >= 80
+                    )
+                    if ocr_frames is not None:
+                        ocr_path, ocr_stats = build_ocr_notes_from_frames(
+                            frame_results=ocr_frames,
+                            task_dir=task_dir,
+                            transcript_path=transcript_path if has_usable_transcript else None,
+                            interval_sec=float((ocr_scan_meta or {}).get("interval_sec") or 2.0),
+                            scan_meta=ocr_scan_meta,
+                        )
+                        tracker.set_artifact("ocr_notes", ocr_path)
+                        used_ocr = True
+                        v_note = "（命中缓存）" if ocr_stats.get("video_cache_hit") else ""
+                        tracker.emit(
+                            stage="ocr",
+                            event_type="stage_done",
+                            detail=(
+                                f"画面 OCR 完成{v_note}（识别 {ocr_stats['ocr_scanned_frames']}/{ocr_stats['total_frames']} 帧，"
+                                f"提取 {ocr_stats['kept_entries']} 条增量文字，耗时 {ocr_stats['elapsed_seconds']}s）"
+                            ),
+                            data=ocr_stats,
+                        )
+                        if not has_usable_transcript:
+                            full_bottom = task_dir / "ocr_bottom_full.txt"
+                            fallback_src = full_bottom if (full_bottom.is_file() and full_bottom.stat().st_size > 40) else ocr_path
+                            transcript_path.write_text(fallback_src.read_text(encoding="utf-8"), encoding="utf-8")
+                            tracker.set_artifact("transcript", transcript_path)
+                            base_source = ""
+                    elif ocr_error is not None:
+                        logger.warning("%s parallel OCR skipped after error: %s", run_label, ocr_error)
+                        tracker.emit(stage="ocr", event_type="warning", detail=f"画面 OCR 跳过，继续使用本地 ASR: {ocr_error}")
+                    elif not has_usable_transcript and not req.disable_ocr:
+                        ocr_path = _run_ocr_step(
+                            metadata=metadata,
+                            task_dir=task_dir,
+                            transcript_path=None,
+                            config=config,
+                            tracker=tracker,
+                            stage_detail="检测到人声极少，回退启用画面 OCR...",
+                            skip_warning_prefix="画面 OCR 跳过",
+                            run_label=run_label,
+                        )
+                        if ocr_path is not None:
+                            used_ocr = True
+                            full_bottom = task_dir / "ocr_bottom_full.txt"
+                            fallback_src = full_bottom if (full_bottom.is_file() and full_bottom.stat().st_size > 40) else ocr_path
+                            transcript_path.write_text(fallback_src.read_text(encoding="utf-8"), encoding="utf-8")
+                            tracker.set_artifact("transcript", transcript_path)
+                            base_source = ""
 
                 if not (transcript_path.is_file() and transcript_path.stat().st_size > 0):
                     raise RuntimeError("未能从该视频提取到任何有效语音或画面文字内容。")

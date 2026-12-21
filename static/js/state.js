@@ -36,6 +36,7 @@ export const SOURCE_MAP = {
   "bili_cc+ocr": ["B站CC字幕 + 画面OCR", "st-ocr"],
   local_asr: ["本地ASR", "st-asr"],
   "local_asr+ocr": ["本地ASR + 画面OCR", "st-ocr"],
+  hardsub_ocr: ["画面硬字幕OCR", "st-ocr"],
   ocr_only: ["画面OCR", "st-ocr"],
 };
 

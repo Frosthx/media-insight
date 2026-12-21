@@ -649,3 +649,403 @@ def extract_video_ocr(
         interval_sec=interval_sec,
         scan_meta=scan_meta,
     )
+
+
+def _extract_hardsub_line(obs_list: list[dict[str, Any]], watermarks: set[str]) -> str:
+    """Extract clean subtitle text from a frame ALREADY cropped to the bottom subtitle band."""
+    kept: list[dict[str, Any]] = []
+    for o in obs_list:
+        txt = str(o.get("text") or "").strip()
+        nt = _norm_text(txt)
+        if len(nt) < 2 or nt in watermarks or nt in WATERMARK_EXACT:
+            continue
+        conf = float(o.get("conf") or 0.0)
+        if conf < 0.50 and len(nt) < 5:
+            continue
+        # Skip full-height narrow vertical artifacts in the cropped wide bottom strip
+        # (normalized h is ~7x larger than pixel aspect in a 960x130 strip, so do NOT use h > w * 1.6)
+        w = float(o.get("w") or 0.0)
+        h = float(o.get("h") or 0.0)
+        if h > 0.75 and 0 < w < 0.06 and len(nt) <= 10:
+            continue
+        kept.append(o)
+
+    if not kept:
+        return ""
+    lines = _group_observations_into_lines(kept)
+    has_zh = any(line["script"] == "zh" for line in lines)
+    if has_zh:
+        chosen = [line["text"] for line in lines if line["script"] == "zh"]
+    else:
+        chosen = [line["text"] for line in lines if len(_norm_text(line["text"])) >= 3]
+    return " ".join(chosen).strip()
+
+
+def _format_hardsub_transcript(
+    merged_entries: list[tuple[float, str]],
+    timestamp_interval: int = 30,
+) -> str:
+    """Format merged timestamped hardsub entries into standard transcript.txt layout."""
+    if not merged_entries:
+        return ""
+    blocks: list[str] = []
+    cur_ts: Optional[float] = None
+    cur_parts: list[str] = []
+
+    def _flush() -> None:
+        if cur_ts is not None and cur_parts:
+            blocks.append(f"[{_format_mmss(cur_ts)}] {' '.join(cur_parts)}")
+
+    for ts, txt in merged_entries:
+        clean = re.sub(r"\s+", " ", txt).strip()
+        if not clean:
+            continue
+        if cur_ts is None:
+            cur_ts = ts
+            cur_parts = [clean]
+            continue
+        if (ts - cur_ts) >= max(5, int(timestamp_interval)) or sum(len(p) for p in cur_parts) >= 260:
+            _flush()
+            cur_ts = ts
+            cur_parts = [clean]
+        else:
+            cur_parts.append(clean)
+    _flush()
+    return "\n\n".join(blocks).strip() + "\n"
+
+
+def _run_vision_ocr_cmd(
+    vision_bin: Path,
+    frames_dir: Path,
+    raw_json_path: Path,
+    diff_threshold: float,
+    timeout_sec: int,
+    is_canceled: Optional[Callable[[], bool]] = None,
+) -> list[dict[str, Any]]:
+    """Run vision-ocr binary with cancellation polling and bounded timeout."""
+    proc = subprocess.Popen(
+        [str(vision_bin), str(frames_dir), str(raw_json_path), str(diff_threshold)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    start_mono = time.monotonic()
+    try:
+        while True:
+            if is_canceled and is_canceled():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                raise RuntimeError("用户已中止画面 OCR 任务")
+            try:
+                proc.wait(timeout=0.4)
+                break
+            except subprocess.TimeoutExpired:
+                if (time.monotonic() - start_mono) >= timeout_sec:
+                    proc.kill()
+                    raise RuntimeError(f"macOS Vision OCR 执行超时 (>{timeout_sec}s)。")
+        out_txt, err_txt = proc.communicate(timeout=5)
+        if proc.returncode != 0:
+            raise RuntimeError(f"macOS Vision OCR 执行失败:\n{(err_txt or out_txt).strip()}")
+        return json.loads(raw_json_path.read_text(encoding="utf-8"))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def probe_video_hardsub(
+    video_path: Path,
+    duration_seconds: float,
+    task_dir: Path,
+    num_anchors: int = 14,
+    burst_offset_sec: float = 3.0,
+    bottom_ratio: float = 0.24,
+    min_hit_ratio: float = 0.42,
+    min_distinct_lines: int = 6,
+    min_zh_anchors: int = 5,
+    min_y_align: float = 0.75,
+    is_canceled: Optional[Callable[[], bool]] = None,
+) -> dict[str, Any]:
+    """Fast (~3s) visual probe checking whether a video carries continuous bottom hardcoded subtitles.
+
+    Samples ``num_anchors`` evenly spaced timestamps across 8%..92% of the video, grabbing a
+    2-frame micro-burst ``(t, t + burst_offset_sec)`` at each anchor so brief inter-sentence
+    pauses in documentaries do not cause false negatives. Requires both coverage and consistent
+    vertical baseline alignment (``y_align``) to reject incidental UI/caption overlays.
+    """
+    t0 = time.monotonic()
+    dur = float(duration_seconds or 0.0)
+    if dur < 90.0 or not video_path.is_file():
+        return {
+            "has_hardsub": False,
+            "reason": "too_short_or_missing",
+            "anchors": 0,
+            "samples": 0,
+            "hits": 0,
+            "zh_hits": 0,
+            "distinct_lines": 0,
+            "hit_ratio": 0.0,
+            "y_align": 0.0,
+            "elapsed_seconds": 0.0,
+        }
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    ffmpeg = ensure_ffmpeg()
+    vision_bin = ensure_vision_ocr_binary()
+    anchors = max(6, min(20, int(num_anchors)))
+    start_t = dur * 0.08
+    end_t = dur * 0.92
+    step = (end_t - start_t) / max(1, anchors - 1)
+    crop_y = round(1.0 - bottom_ratio, 4)
+    vf = f"scale=960:-2,crop=iw:ih*{bottom_ratio:.3f}:0:ih*{crop_y:.3f}"
+    offsets = (0.0, max(0.5, float(burst_offset_sec)))
+
+    jobs: list[tuple[int, int, float]] = []
+    for idx in range(anchors):
+        ts = start_t + idx * step
+        for sub_i, off in enumerate(offsets):
+            jobs.append((idx, sub_i, min(max(0.0, dur - 1.0), ts + off)))
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="hardsub_probe_", dir=str(task_dir)))
+    try:
+        def _grab_frame(job: tuple[int, int, float]) -> bool:
+            if is_canceled and is_canceled():
+                return False
+            a_idx, sub_i, ts_val = job
+            out_jpg = tmp_dir / f"probe_{a_idx:03d}_{sub_i}.jpg"
+            proc = subprocess.run(
+                [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    f"{ts_val:.2f}",
+                    "-i",
+                    str(video_path),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    vf,
+                    "-q:v",
+                    "4",
+                    str(out_jpg),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            return proc.returncode == 0 and out_jpg.is_file() and out_jpg.stat().st_size > 0
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            extracted = sum(1 for ok in pool.map(_grab_frame, jobs) if ok)
+
+        if is_canceled and is_canceled():
+            raise RuntimeError("用户已中止硬字幕探针")
+
+        if extracted < anchors:
+            return {
+                "has_hardsub": False,
+                "reason": "insufficient_probe_frames",
+                "anchors": anchors,
+                "samples": extracted,
+                "hits": 0,
+                "zh_hits": 0,
+                "distinct_lines": 0,
+                "hit_ratio": 0.0,
+                "y_align": 0.0,
+                "elapsed_seconds": round(time.monotonic() - t0, 2),
+            }
+
+        raw_json = tmp_dir / "probe_raw.json"
+        frame_results = _run_vision_ocr_cmd(
+            vision_bin=vision_bin,
+            frames_dir=tmp_dir,
+            raw_json_path=raw_json,
+            diff_threshold=0.0,
+            timeout_sec=60,
+            is_canceled=is_canceled,
+        )
+
+        # Filter static watermarks appearing identically in >= 33% of distant probe frames
+        norm_freq: Counter[str] = Counter()
+        for fr in frame_results:
+            seen: set[str] = set()
+            for o in fr.get("obs") or []:
+                nt = _norm_text(str(o.get("text") or ""))
+                if len(nt) >= 2:
+                    seen.add(nt)
+            for nt in seen:
+                norm_freq[nt] += 1
+        wm_thresh = max(4, int(len(frame_results) * 0.33))
+        watermarks = {nt for nt, cnt in norm_freq.items() if cnt >= wm_thresh}
+
+        anchor_hit_map: dict[int, list[bool]] = {}
+        distinct_zh: set[str] = set()
+        zh_ys: list[float] = []
+
+        for fr_idx, fr in enumerate(frame_results):
+            stem = Path(str(fr.get("file") or "")).stem
+            parts = stem.split("_")
+            if len(parts) >= 3 and parts[1].isdigit():
+                a_idx = int(parts[1])
+            else:
+                a_idx = fr_idx // len(offsets)
+            obs_list = fr.get("obs") or []
+            line = _extract_hardsub_line(obs_list, watermarks)
+            nt = _norm_text(line)
+            if len(nt) >= 4:
+                slot = anchor_hit_map.setdefault(a_idx, [False, False])
+                slot[0] = True
+                if _classify_script(line) == "zh":
+                    slot[1] = True
+                    distinct_zh.add(nt)
+                    for o in obs_list:
+                        o_txt = str(o.get("text") or "").strip()
+                        o_nt = _norm_text(o_txt)
+                        if len(o_nt) >= 2 and o_nt not in watermarks and _classify_script(o_txt) == "zh":
+                            zh_ys.append(float(o.get("y") or 0.0) + float(o.get("h") or 0.0) * 0.5)
+
+        anchor_hits = sum(1 for hit, _ in anchor_hit_map.values() if hit)
+        zh_anchors = sum(1 for _, zh in anchor_hit_map.values() if zh)
+        hit_ratio = round(anchor_hits / max(1, anchors), 3)
+
+        y_align = 0.0
+        if zh_ys:
+            ys_sorted = sorted(zh_ys)
+            med_y = ys_sorted[len(ys_sorted) // 2]
+            y_align = round(sum(1 for y in ys_sorted if abs(y - med_y) <= 0.14) / len(ys_sorted), 3)
+
+        has_hardsub = (
+            hit_ratio >= min_hit_ratio
+            and zh_anchors >= min_zh_anchors
+            and len(distinct_zh) >= min_distinct_lines
+            and y_align >= min_y_align
+        )
+        return {
+            "has_hardsub": has_hardsub,
+            "reason": "matched" if has_hardsub else "low_coverage",
+            "anchors": anchors,
+            "samples": len(frame_results),
+            "hits": anchor_hits,
+            "zh_hits": zh_anchors,
+            "distinct_lines": len(distinct_zh),
+            "hit_ratio": hit_ratio,
+            "y_align": y_align,
+            "elapsed_seconds": round(time.monotonic() - t0, 2),
+        }
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def extract_hardsub_transcript(
+    video_path: Path,
+    task_dir: Path,
+    interval_sec: float = 1.5,
+    timestamp_interval: int = 30,
+    bottom_ratio: float = 0.24,
+    diff_threshold: float = 2.0,
+    progress_cb: Optional[Callable[[str], None]] = None,
+    is_canceled: Optional[Callable[[], bool]] = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Fast-track bottom-band Vision OCR producing full transcript.txt directly without ASR."""
+    t0 = time.monotonic()
+    ffmpeg = ensure_ffmpeg()
+    vision_bin = ensure_vision_ocr_binary()
+    crop_y = round(1.0 - bottom_ratio, 4)
+    vf = f"fps=1/{interval_sec},scale=960:-2,crop=iw:ih*{bottom_ratio:.3f}:0:ih*{crop_y:.3f}"
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="hardsub_ocr_", dir=str(task_dir)))
+    try:
+        if progress_cb:
+            progress_cb(f"硬字幕快轨：正在按每 {interval_sec:.1f}s 抽取底部字幕带...")
+        try:
+            ff_proc = subprocess.run(
+                [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(video_path),
+                    "-vf",
+                    vf,
+                    "-q:v",
+                    "4",
+                    str(tmp_dir / "frame_%06d.jpg"),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=900,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("硬字幕快轨 ffmpeg 抽帧超时 (>900s)。") from exc
+        if ff_proc.returncode != 0:
+            raise RuntimeError(f"硬字幕快轨 ffmpeg 抽帧失败:\n{(ff_proc.stderr or ff_proc.stdout).strip()}")
+
+        frame_files = sorted(tmp_dir.glob("frame_*.jpg"))
+        if not frame_files:
+            raise RuntimeError("硬字幕快轨未抽取到任何视频帧。")
+
+        if progress_cb:
+            progress_cb(f"硬字幕快轨：正在通过 macOS Vision 识别 {len(frame_files)} 帧底部字幕...")
+        raw_json = tmp_dir / "hardsub_raw.json"
+        ocr_timeout = max(600, min(2400, len(frame_files)))
+        frame_results = _run_vision_ocr_cmd(
+            vision_bin=vision_bin,
+            frames_dir=tmp_dir,
+            raw_json_path=raw_json,
+            diff_threshold=diff_threshold,
+            timeout_sec=ocr_timeout,
+            is_canceled=is_canceled,
+        )
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    total_frames = len(frame_results)
+    ocr_scanned = sum(1 for f in frame_results if not f.get("skipped"))
+
+    # Filter static watermarks appearing across >= 30% of frames
+    norm_freq: Counter[str] = Counter()
+    for fr in frame_results:
+        seen_in_frame: set[str] = set()
+        for o in fr.get("obs") or []:
+            nt = _norm_text(str(o.get("text") or ""))
+            if len(nt) >= 2:
+                seen_in_frame.add(nt)
+        for nt in seen_in_frame:
+            norm_freq[nt] += 1
+    watermark_threshold = max(8, int(total_frames * 0.30))
+    watermarks = {nt for nt, cnt in norm_freq.items() if cnt >= watermark_threshold}
+
+    raw_lines: list[tuple[float, str]] = []
+    for idx, fr in enumerate(frame_results):
+        ts = idx * interval_sec
+        line = _extract_hardsub_line(fr.get("obs") or [], watermarks)
+        if line and len(_norm_text(line)) >= 2:
+            raw_lines.append((ts, line))
+
+    merged_lines = _merge_temporal_entries(raw_lines, sim_threshold=0.78)
+    full_lines = [f"[{_format_mmss(ts)}] {txt}" for ts, txt in merged_lines]
+    (task_dir / "ocr_bottom_full.txt").write_text("\n".join(full_lines) + "\n", encoding="utf-8")
+
+    transcript_text = _format_hardsub_transcript(merged_lines, timestamp_interval=timestamp_interval)
+    transcript_path = task_dir / "transcript.txt"
+    transcript_path.write_text(transcript_text, encoding="utf-8")
+
+    char_count = sum(len(txt) for _, txt in merged_lines)
+    elapsed = round(time.monotonic() - t0, 2)
+    stats = {
+        "total_frames": total_frames,
+        "ocr_scanned_frames": ocr_scanned,
+        "watermarks_filtered": len(watermarks),
+        "entries": len(merged_lines),
+        "char_count": char_count,
+        "interval_sec": interval_sec,
+        "elapsed_seconds": elapsed,
+    }
+    return transcript_path, stats

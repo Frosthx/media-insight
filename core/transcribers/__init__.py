@@ -19,7 +19,14 @@ from .mlx_asr import (
     download_audio_for_asr,
     infer_asr_language_and_prompt,
 )
-from .vision_ocr import build_ocr_notes_from_frames, extract_video_ocr, scan_video_ocr_raw
+from .vision_ocr import (
+    build_ocr_notes_from_frames,
+    download_video_for_ocr,
+    extract_hardsub_transcript,
+    extract_video_ocr,
+    probe_video_hardsub,
+    scan_video_ocr_raw,
+)
 
 TRANSCRIPT_SOURCE_LABELS: dict[str, str] = {
     "bili_ai": "B站AI字幕",
@@ -28,6 +35,7 @@ TRANSCRIPT_SOURCE_LABELS: dict[str, str] = {
     "bili_cc+ocr": "B站CC字幕 + 画面OCR",
     "local_asr": "本地ASR",
     "local_asr+ocr": "本地ASR + 画面OCR",
+    "hardsub_ocr": "画面硬字幕OCR",
     "ocr_only": "画面OCR",
 }
 
@@ -51,7 +59,7 @@ def combine_transcript_source(base_source: str, used_ocr: bool) -> str:
         return base
     if not base:
         return "ocr_only"
-    if base.endswith("+ocr") or base == "ocr_only":
+    if base.endswith("+ocr") or base in {"ocr_only", "hardsub_ocr"}:
         return base
     return f"{base}+ocr"
 
@@ -75,6 +83,11 @@ def infer_transcript_source(task_dir: Optional[Path], explicit: Optional[str] = 
 
     ocr_file = task_dir / "ocr_notes.txt"
     has_ocr = ocr_file.is_file() and ocr_file.stat().st_size > 0
+    if not base and not has_ocr:
+        bottom_full = task_dir / "ocr_bottom_full.txt"
+        transcript_file = task_dir / "transcript.txt"
+        if bottom_full.is_file() and bottom_full.stat().st_size > 0 and transcript_file.is_file() and transcript_file.stat().st_size > 0:
+            return "hardsub_ocr"
     return combine_transcript_source(base, has_ocr)
 
 
@@ -91,9 +104,12 @@ __all__ = [
     "combine_transcript_source",
     "detect_subtitle_source",
     "download_audio_for_asr",
+    "download_video_for_ocr",
+    "extract_hardsub_transcript",
     "extract_video_ocr",
     "get_asr_provider",
     "infer_asr_language_and_prompt",
     "infer_transcript_source",
+    "probe_video_hardsub",
     "scan_video_ocr_raw",
 ]
