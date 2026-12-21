@@ -52,10 +52,10 @@ def ensure_ffmpeg() -> str:
     return binary
 
 
-def _ensure_hf_endpoint(model_repo: str) -> None:
-    """Auto-fallback to hf-mirror.com if huggingface.co is unreachable and model isn't cached."""
-    if os.environ.get("HF_ENDPOINT"):
-        return
+def _find_cached_hf_snapshot(model_repo: str) -> Optional[Path]:
+    """Return local HF snapshot directory if model config & weights are already cached."""
+    if not model_repo or Path(model_repo).expanduser().is_dir():
+        return Path(model_repo).expanduser() if model_repo else None
     cache_key = "models--" + model_repo.replace("/", "--")
     hub_cache = os.environ.get("HF_HUB_CACHE")
     if hub_cache:
@@ -64,8 +64,28 @@ def _ensure_hf_endpoint(model_repo: str) -> None:
         hub_root = Path(os.environ["HF_HOME"]).expanduser() / "hub"
     else:
         hub_root = Path.home() / ".cache" / "huggingface" / "hub"
-    cache_dir = hub_root / cache_key / "snapshots"
-    if cache_dir.is_dir() and any(cache_dir.iterdir()):
+    snapshots_dir = hub_root / cache_key / "snapshots"
+    if not snapshots_dir.is_dir():
+        return None
+    weight_names = ("weights.safetensors", "model.safetensors", "weights.npz")
+    candidates = sorted(
+        (p for p in snapshots_dir.iterdir() if p.is_dir()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for snap in candidates:
+        if (snap / "config.json").is_file() and any((snap / w).is_file() for w in weight_names):
+            return snap
+    return None
+
+
+def _ensure_hf_endpoint(model_repo: str) -> None:
+    """Use offline mode when model is already cached; otherwise auto-fallback to hf-mirror.com."""
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+    if _find_cached_hf_snapshot(model_repo) is not None:
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        return
+    if os.environ.get("HF_ENDPOINT"):
         return
     try:
         req = urllib.request.Request("https://huggingface.co/api/models", method="HEAD")
@@ -109,6 +129,13 @@ def _format_srt_timestamp(seconds: float) -> str:
     minutes, rem = divmod(rem, 60_000)
     secs, ms = divmod(rem, 1000)
     return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
+
+
+def _fmt_mmss(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
 
 
 def build_asr_initial_prompt(metadata: Optional[dict[str, Any]] = None) -> str:
@@ -246,6 +273,7 @@ def _run_mlx_transcribe_subprocess(
     duration_seconds: Optional[float] = None,
     is_canceled: Optional[Callable[[], bool]] = None,
     on_pid: Optional[Callable[[Optional[int]], None]] = None,
+    on_progress: Optional[Callable[[int, float, float], None]] = None,
 ) -> dict[str, Any]:
     """Run mlx_whisper.transcribe in an isolated short-lived subprocess so macOS
     reclaims 100% of Metal IOAccelerator VRAM when transcription finishes."""
@@ -293,6 +321,7 @@ def _run_mlx_transcribe_subprocess(
         if root_str not in py_parts:
             py_parts.insert(0, root_str)
         worker_env["PYTHONPATH"] = os.pathsep.join(py_parts)
+        worker_env["PYTHONUNBUFFERED"] = "1"
 
         cmd = [
             sys.executable,
@@ -313,10 +342,57 @@ def _run_mlx_transcribe_subprocess(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            bufsize=1,
             start_new_session=True,
         )
         if on_pid is not None:
             on_pid(proc.pid)
+
+        stdout_tail: list[str] = []
+        stderr_tail: list[str] = []
+
+        def _drain_stdout() -> None:
+            assert proc is not None and proc.stdout is not None
+            try:
+                for raw_line in proc.stdout:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    if line.startswith("{") and '"type"' in line:
+                        try:
+                            ev = json.loads(line)
+                            if isinstance(ev, dict) and ev.get("type") == "progress" and on_progress is not None:
+                                on_progress(
+                                    int(ev.get("pct") or 0),
+                                    float(ev.get("done_sec") or 0.0),
+                                    float(ev.get("total_sec") or 0.0),
+                                )
+                                continue
+                        except (ValueError, TypeError):
+                            pass
+                    stdout_tail.append(line)
+                    if len(stdout_tail) > 40:
+                        del stdout_tail[: len(stdout_tail) - 40]
+            except OSError:
+                pass
+
+        def _drain_stderr() -> None:
+            assert proc is not None and proc.stderr is not None
+            try:
+                for raw_line in proc.stderr:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    stderr_tail.append(line)
+                    if len(stderr_tail) > 60:
+                        del stderr_tail[: len(stderr_tail) - 60]
+            except OSError:
+                pass
+
+        t_out = threading.Thread(target=_drain_stdout, name="mlx-asr-stdout", daemon=True)
+        t_err = threading.Thread(target=_drain_stderr, name="mlx-asr-stderr", daemon=True)
+        t_out.start()
+        t_err.start()
 
         while True:
             if is_canceled and is_canceled():
@@ -330,9 +406,10 @@ def _run_mlx_transcribe_subprocess(
                     _terminate_proc_group(proc)
                     raise RuntimeError(f"本地 ASR 子进程超时 (>{int(timeout_sec)}s)")
 
-        stdout_text, stderr_text = proc.communicate(timeout=5)
+        t_out.join(timeout=3.0)
+        t_err.join(timeout=3.0)
         if proc.returncode != 0:
-            err = (stderr_text or stdout_text or "").strip()
+            err = ("\n".join(stderr_tail) or "\n".join(stdout_tail) or "").strip()
             raise RuntimeError(f"本地 ASR 子进程失败 (exit={proc.returncode}): {err[-600:]}")
 
         if not res_path.is_file() or res_path.stat().st_size == 0:
@@ -384,6 +461,7 @@ class MlxWhisperTranscriber(Transcriber):
         initial_prompt: Optional[str] = None,
         duration_seconds: Optional[float] = None,
         progress_cb: Optional[Callable[[str], None]] = None,
+        live_progress_cb: Optional[Callable[[str], None]] = None,
         is_canceled: Optional[Callable[[], bool]] = None,
         on_pid: Optional[Callable[[Optional[int]], None]] = None,
     ) -> tuple[Path, dict[str, Any]]:
@@ -394,6 +472,30 @@ class MlxWhisperTranscriber(Transcriber):
         if progress_cb:
             progress_cb(f"正在使用 {self.model_repo.split('/')[-1]} 进行本地语音识别...")
 
+        last_live_mono = 0.0
+        last_live_pct = -1
+        next_milestone = 20
+
+        def _handle_progress(pct: int, done_sec: float, total_sec: float) -> None:
+            nonlocal last_live_mono, last_live_pct, next_milestone
+            pct_clamped = max(0, min(99, int(pct)))
+            now = time.monotonic()
+            dur_txt = f"（{_fmt_mmss(done_sec)} / {_fmt_mmss(total_sec)}）" if total_sec > 0 else ""
+
+            crossed_milestone = False
+            while next_milestone <= 80 and pct_clamped >= next_milestone:
+                crossed_milestone = True
+                if progress_cb:
+                    progress_cb(f"本地 ASR 进度 {next_milestone}%{dur_txt}")
+                next_milestone += 20
+
+            if live_progress_cb and pct_clamped >= 1:
+                pct_delta = pct_clamped - last_live_pct
+                if crossed_milestone or (pct_delta >= 2 and (last_live_pct < 0 or (now - last_live_mono) >= 12.0)) or (last_live_pct < 0 and pct_clamped >= 1):
+                    last_live_mono = now
+                    last_live_pct = pct_clamped
+                    live_progress_cb(f"本地转写中 {pct_clamped}%{dur_txt}")
+
         with _MLX_TRANSCRIBE_LOCK:
             result = _run_mlx_transcribe_subprocess(
                 audio_path=audio_path,
@@ -403,6 +505,7 @@ class MlxWhisperTranscriber(Transcriber):
                 duration_seconds=duration_seconds,
                 is_canceled=is_canceled,
                 on_pid=on_pid,
+                on_progress=_handle_progress if (live_progress_cb or progress_cb) else None,
             )
         segments = result.get("segments") or []
 
@@ -462,6 +565,73 @@ class MlxWhisperTranscriber(Transcriber):
         return srt_path, stats
 
 
+def _install_worker_progress_tqdm(transcribe_mod: Any) -> None:
+    """Scope progress capture strictly to mlx_whisper.transcribe's frame progress bar."""
+    orig_tqdm_mod = getattr(transcribe_mod, "tqdm", None)
+    orig_tqdm_cls = getattr(orig_tqdm_mod, "tqdm", None) if orig_tqdm_mod is not None else None
+    if orig_tqdm_cls is None:
+        return
+
+    class _SilentFrameProgressBar:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.total = float(kwargs.get("total") or 0.0)
+            self.disable = bool(kwargs.get("disable", False))
+            self.n = 0.0
+            self._last_pct = -1
+            self._last_emit = 0.0
+
+        def __enter__(self) -> "_SilentFrameProgressBar":
+            return self
+
+        def __exit__(self, *_exc: Any) -> None:
+            return None
+
+        def update(self, n: float = 1.0) -> None:
+            if n:
+                self.n += float(n)
+            if self.disable or self.total <= 0:
+                return
+            pct = max(0, min(99, int((self.n / self.total) * 100.0)))
+            now = time.monotonic()
+            hit_milestone = (pct // 20) > max(0, self._last_pct // 20) and pct >= 20
+            first_tick = self._last_pct < 0 and pct >= 1
+            if hit_milestone or first_tick or (pct >= self._last_pct + 2 and (now - self._last_emit) >= 2.0):
+                self._last_pct = pct
+                self._last_emit = now
+                if hit_milestone:
+                    try:
+                        import mlx.core as mx  # type: ignore[import-untyped]
+
+                        if hasattr(mx, "clear_cache"):
+                            mx.clear_cache()
+                    except Exception:  # noqa: BLE001
+                        pass
+                # Whisper uses HOP_LENGTH=160, SAMPLE_RATE=16000 => 100 mel frames / second
+                done_sec = round(self.n / 100.0, 1)
+                total_sec = round(self.total / 100.0, 1)
+                print(
+                    json.dumps(
+                        {"type": "progress", "pct": pct, "done_sec": done_sec, "total_sec": total_sec},
+                        ensure_ascii=False,
+                    ),
+                    flush=True,
+                )
+
+        def close(self) -> None:
+            return None
+
+    class _ScopedTqdmProxy:
+        def tqdm(self, *args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("unit") == "frames" and kwargs.get("total"):
+                return _SilentFrameProgressBar(*args, **kwargs)
+            return orig_tqdm_cls(*args, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(orig_tqdm_mod, name)
+
+    transcribe_mod.tqdm = _ScopedTqdmProxy()
+
+
 def _worker_main(req_file: Path, res_file: Path) -> int:
     """Isolated worker entrypoint executed in a short-lived subprocess."""
     ensure_brew_in_path()
@@ -469,10 +639,28 @@ def _worker_main(req_file: Path, res_file: Path) -> int:
     model_repo = str(req.get("model_repo") or DEFAULT_ASR_MODEL).strip()
     _ensure_hf_endpoint(model_repo)
 
+    # Cap MLX Metal cache to 2 GiB so multi-hour audio files don't balloon VRAM to 10+ GiB
+    try:
+        import mlx.core as mx  # type: ignore[import-untyped]
+
+        if hasattr(mx, "set_cache_limit"):
+            mx.set_cache_limit(2 * 1024 * 1024 * 1024)
+    except Exception:  # noqa: BLE001
+        pass
+
     import mlx_whisper  # type: ignore[import-untyped]
 
+    try:
+        transcribe_mod = importlib.import_module("mlx_whisper.transcribe")
+        _install_worker_progress_tqdm(transcribe_mod)
+    except Exception:  # noqa: BLE001
+        pass
+
+    local_snap = _find_cached_hf_snapshot(model_repo)
+    resolved_model = str(local_snap) if local_snap is not None else model_repo
+
     kwargs: dict[str, Any] = {
-        "path_or_hf_repo": model_repo,
+        "path_or_hf_repo": resolved_model,
         "condition_on_previous_text": False,
         "verbose": False,
     }

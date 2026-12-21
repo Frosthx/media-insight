@@ -458,10 +458,10 @@ def scan_video_ocr_raw(
                     ],
                     capture_output=True,
                     text=True,
-                    timeout=300,
+                    timeout=900,
                 )
             except subprocess.TimeoutExpired as exc:
-                raise RuntimeError("ffmpeg 抽帧超时 (>300s)。") from exc
+                raise RuntimeError("ffmpeg 抽帧超时 (>900s)。") from exc
             if ff_proc.returncode != 0:
                 raise RuntimeError(f"ffmpeg 抽帧失败:\n{(ff_proc.stderr or ff_proc.stdout).strip()}")
 
@@ -472,15 +472,16 @@ def scan_video_ocr_raw(
         if progress_cb:
             progress_cb(f"正在通过 macOS Vision 识别 {len(frame_files)} 帧画面文字...")
         raw_json_path = tmp_dir / "ocr_raw.json"
+        ocr_timeout = max(600, min(2400, len(frame_files)))
         try:
             ocr_proc = subprocess.run(
                 [str(vision_bin), str(tmp_dir), str(raw_json_path), str(diff_threshold)],
                 capture_output=True,
                 text=True,
-                timeout=600,
+                timeout=ocr_timeout,
             )
         except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("macOS Vision OCR 执行超时 (>600s)。") from exc
+            raise RuntimeError(f"macOS Vision OCR 执行超时 (>{ocr_timeout}s)。") from exc
         if ocr_proc.returncode != 0:
             raise RuntimeError(
                 f"macOS Vision OCR 执行失败:\n{(ocr_proc.stderr or ocr_proc.stdout).strip()}"

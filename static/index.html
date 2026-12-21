@@ -14,10 +14,11 @@
   <title>Media Insight</title>
 </head>
 <body>
-  <div class="layout" id="layout">
+  <div class="layout mode-home" id="layout">
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-inner">
         <div class="sidebar-top desktop-only">
+          <button type="button" class="brand" data-go-home title="返回主页"><span class="dot"></span><span>Media Insight</span></button>
           <button type="button" class="sidebar-toggle-btn" id="btnSidebarCollapse" data-tip="收起面板 (⌘ + \)" aria-label="收起任务列表">
             <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
               <line x1="3" y1="5" x2="17" y2="5"/>
@@ -26,10 +27,10 @@
               <path d="M6.2 7.4L3 10L6.2 12.6Z" fill="currentColor" stroke="none"/>
             </svg>
           </button>
-          <div class="brand"><span class="dot"></span><span>Media Insight</span></div>
         </div>
         <div class="sidebar-peek-hdr desktop-only">
           <span style="font-weight:600;color:#e2e8f0;font-size:13px;">任务列表</span>
+          <button type="button" class="link-btn" data-go-home>返回主页</button>
         </div>
         <form class="box" id="submitForm">
           <textarea id="sourceInput" placeholder="粘贴 B 站分享文案、视频 / 分 P / 合集链接或 BV 号..." required></textarea>
@@ -77,6 +78,7 @@
     <div class="main-shell" id="mainShell">
       <header class="top-bar">
         <div class="top-bar-left">
+          <button type="button" class="brand top-brand" data-go-home title="返回主页"><span class="dot"></span><span>Media Insight</span></button>
           <button type="button" class="sidebar-toggle-btn desktop-only" id="btnSidebarExpand" data-tip="展开面板 (⌘ + \)" aria-label="展开任务列表">
             <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
               <line x1="3" y1="5" x2="17" y2="5"/>
@@ -85,7 +87,6 @@
               <path d="M13.8 7.4L17 10L13.8 12.6Z" fill="currentColor" stroke="none"/>
             </svg>
           </button>
-          <div class="brand top-brand"><span class="dot"></span><span>Media Insight</span></div>
         </div>
         <div class="hdr-actions">
           <div class="width-seg desktop-only" id="widthSeg" title="调整桌面端正文宽度">
@@ -105,6 +106,72 @@
           </button>
         </div>
       </header>
+      <section class="home-pane" id="homePane" aria-label="研报工作台主页">
+        <div class="home-inner">
+          <section class="home-hero">
+            <div class="home-hero-head">
+              <div class="home-hero-title-wrap">
+                <h1 class="home-hero-title">研报工作台</h1>
+                <div class="home-hero-stats" id="homeHeroStats">加载中...</div>
+              </div>
+              <span class="paseo-pill" id="homePaseoProfilePill" title="由 Paseo Profile 统一调度模型">Paseo</span>
+            </div>
+            <form class="home-composer" id="homeSubmitForm">
+              <textarea id="homeSourceInput" rows="2" placeholder="粘贴 B 站分享文案、视频 / 分 P / 合集链接或 BV 号..." required></textarea>
+              <div class="home-composer-bar">
+                <span class="home-composer-hint">支持单视频、分 P、合集链接 · ⌘/Ctrl + Enter 提交</span>
+                <div class="submit-btns">
+                  <button type="button" id="homeBtnInspect" title="解析视频分 P 或所属合集/收藏夹并批量选集">选集</button>
+                  <button type="submit" class="primary" id="homeBtnSubmit">提交</button>
+                </div>
+              </div>
+            </form>
+            <div class="home-wl-strip" id="homeWatchLaterStrip" style="display:none;"></div>
+          </section>
+
+          <section class="home-active-strip" id="homeActiveStrip" style="display:none;"></section>
+
+          <section class="home-library">
+            <div class="home-toolbar">
+              <div class="home-search-wrap">
+                <svg class="home-search-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+                </svg>
+                <input id="homeSearchInput" placeholder="搜索标题、UP 主、分类或 AI 结论..." />
+                <button type="button" class="home-search-clear" id="homeSearchClear" style="display:none;" aria-label="清除搜索">✕</button>
+              </div>
+              <div class="home-tabs" id="homeViewTabs">
+                <button type="button" class="home-tab active" data-view="all">全部</button>
+                <button type="button" class="home-tab" data-view="unread">未读</button>
+                <button type="button" class="home-tab" data-view="featured">★ 精选</button>
+                <button type="button" class="home-tab" data-view="active">进行中</button>
+                <button type="button" class="home-tab" data-view="failed" style="display:none;">失败</button>
+                <button type="button" class="home-tab" data-view="archived">已归档</button>
+              </div>
+            </div>
+            <div class="home-subbar">
+              <div class="home-style-pills" id="homeStylePills"></div>
+              <div class="home-subbar-right">
+                <span class="home-active-author" id="homeAuthorChip" style="display:none;"></span>
+                <button type="button" class="sm home-action-btn" id="btnHomeMarkAllRead" style="display:none;" title="将全部未读研报标记为已读">全标已读</button>
+                <button type="button" class="sm home-action-btn" id="btnHomeBatchToggle" title="勾选多条任务进行批量已读、归档或删除">批量管理</button>
+                <select id="homeSortSelect" title="排序方式" aria-label="排序方式">
+                  <option value="newest">最新总结</option>
+                  <option value="score_desc">评分最高</option>
+                  <option value="oldest">最早总结</option>
+                </select>
+              </div>
+            </div>
+            <div class="home-filter-banner" id="homeFilterBanner" style="display:none;">
+              <span id="homeFilterBannerText"></span>
+              <button type="button" class="link-btn" id="homeBtnResetFilters">重置筛选</button>
+            </div>
+            <div class="home-grid" id="homeTaskGrid">
+              <div class="empty">加载中...</div>
+            </div>
+          </section>
+        </div>
+      </section>
       <section class="reader-pane" id="readerPane">
         <div class="empty">在左侧提交视频或选择任意历史任务查看总结</div>
       </section>
@@ -268,6 +335,23 @@
     <span class="sel-ask-preview" id="selAskPreview"></span>
     <button type="button" class="primary sm sel-ask-dock-btn" id="btnSelAskDock">✦ 追问这段</button>
   </div>
+  <div class="home-batch-bar" id="homeBatchBar" role="region" aria-label="批量操作栏">
+    <div class="home-batch-left">
+      <span class="home-batch-count" id="homeBatchCount">已选 0 项</span>
+      <button type="button" class="sm" id="btnBatchSelectAll">全选当前</button>
+      <button type="button" class="sm" id="btnBatchInvert">反选</button>
+      <button type="button" class="sm" id="btnBatchClear">清空</button>
+    </div>
+    <div class="home-batch-right">
+      <button type="button" class="sm" id="btnBatchMarkRead" disabled>标为已读</button>
+      <button type="button" class="sm" id="btnBatchMarkUnread" disabled>标为未读</button>
+      <button type="button" class="sm" id="btnBatchArchive" disabled>归档</button>
+      <button type="button" class="sm" id="btnBatchUnarchive" style="display:none;" disabled>取消归档</button>
+      <button type="button" class="sm danger" id="btnBatchDelete" disabled>删除</button>
+      <button type="button" class="sm primary" id="btnBatchDone">完成</button>
+    </div>
+  </div>
+  <div class="chat-notify-stack" id="chatNotifyStack" aria-live="polite"></div>
   <div class="toast" id="toast"></div>
   <script type="module" src="/js/app.js"></script>
 </body>

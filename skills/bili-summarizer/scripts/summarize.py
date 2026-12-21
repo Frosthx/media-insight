@@ -105,8 +105,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-ocr", action="store_true", help="无平台字幕时禁用默认并行画面 OCR，仅跑本地 ASR")
     parser.add_argument("--no-asr", action="store_true", help="禁用无平台字幕时的本地 mlx-whisper ASR 兜底")
     parser.add_argument("--heartbeat-interval", type=int, default=15, help="心跳间隔秒数（默认: 15，0 为关闭）")
-    parser.add_argument("--idle-timeout", type=int, default=180, help="无事件最大等待秒数（默认: 180，0 为不限制）")
-    parser.add_argument("--timeout", type=int, default=600, help="CLI 总结总时长上限秒数（默认: 600，0 为不限制）")
+    parser.add_argument("--idle-timeout", type=int, default=900, help="无事件最大等待秒数（默认: 900，0 为不限制）")
+    parser.add_argument("--timeout", type=int, default=1800, help="AI 总结总时长上限秒数（默认: 1800，0 为不限制）")
     parser.add_argument("--quiet", action="store_true", help="静默模式：减少终端过程输出")
     parser.add_argument("--extra-cli-arg", action="append", default=[], help="向目标 CLI 追加额外参数")
     parser.add_argument("--dry-run", action="store_true", help="仅执行抓取、清洗与 Prompt 渲染，不调用 CLI")
@@ -146,9 +146,9 @@ def main(argv: list[str] | None = None) -> int:
             effective_cookies = str(managed_cookie)
 
     try:
-        ocr_max_duration = max(0, int(os.getenv("MEDIA_INSIGHT_OCR_MAX_DURATION", "3600") or "3600"))
+        ocr_max_duration = max(0, int(os.getenv("MEDIA_INSIGHT_OCR_MAX_DURATION", "0") or "0"))
     except ValueError:
-        ocr_max_duration = 3600
+        ocr_max_duration = 0
 
     config = PipelineConfig(
         prompts_dir=PROMPTS_DIR,

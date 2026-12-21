@@ -74,6 +74,18 @@ function syncWatchLaterStateFromItems(items) {
     items.filter((it) => it.bvid && it.aid).map((it) => [it.bvid, it.aid])
   );
   state.watchLaterCount = state.watchLaterBvids.size;
+  state.watchLaterSummarizedCount = items.filter(isItemSucceeded).length;
+  state.watchLaterPreview = items
+    .filter((it) => !isItemDoneOrActive(it))
+    .slice(0, 4)
+    .map((it) => ({
+      bvid: it.bvid,
+      index: it.index,
+      title: it.title || it.bvid,
+      author: it.author || "",
+      duration_str: it.duration_str || "",
+      cover: it.cover || "",
+    }));
   if (pickerState.onWatchLaterChanged) pickerState.onWatchLaterChanged();
 }
 
@@ -585,14 +597,38 @@ export function initEpisodePicker({ onSubmitted, onWatchLaterChanged } = {}) {
       if (failed.length) parts.push(`失败 ${failed.length} 集`);
       toast(parts.join(" · ") || "提交完成");
 
+      const submitMode = pickerState.mode;
       const srcEl = $("sourceInput");
-      if (pickerState.mode === "inspect" && srcEl && (created.length || dupes.length)) {
+      if (submitMode === "inspect" && srcEl && (created.length || dupes.length)) {
         srcEl.value = "";
+      }
+      const homeSrcEl = $("homeSourceInput");
+      if (submitMode === "inspect" && homeSrcEl && (created.length || dupes.length)) {
+        homeSrcEl.value = "";
+      }
+      if (submitMode === "watch_later" && (created.length || dupes.length)) {
+        // Optimistically update existing_task in cache so Home preview & modal reflect newly queued items immediately
+        const submittedByUrl = new Map(
+          [...created, ...dupes].map((t) => [t.bvid, t])
+        );
+        for (const it of group.items || []) {
+          const matched = submittedByUrl.get(it.bvid);
+          if (matched) {
+            it.existing_task = {
+              task_id: matched.task_id,
+              status: matched.status,
+              value_score: null,
+              content_style: "",
+            };
+          }
+        }
+        if (pickerState.watchLaterCache) pickerState.watchLaterCache = pickerState.data;
+        syncWatchLaterStateFromItems(group.items || []);
       }
       closeEpisodePicker();
       const firstTask = created[0] || dupes[0] || null;
       if (pickerState.onSubmitted) {
-        await pickerState.onSubmitted(firstTask ? firstTask.task_id : null);
+        await pickerState.onSubmitted(firstTask ? firstTask.task_id : null, submitMode);
       }
     } catch (e) {
       toast(e.message || "批量提交失败");

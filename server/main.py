@@ -133,6 +133,16 @@ class TaskChatRequest(BaseModel):
     quote: Optional[str] = Field(default=None, max_length=2000, description="可选划词引用片段")
 
 
+class UpdateReadStateRequest(BaseModel):
+    is_read: Optional[bool] = Field(default=None, description="显式设置已读或未读")
+    read_progress: Optional[float] = Field(default=None, ge=0.0, le=100.0, description="阅读滚动百分比 0-100")
+
+
+class BatchActionRequest(BaseModel):
+    task_ids: list[str] = Field(..., min_length=1, max_length=200)
+    action: str = Field(..., description="mark_read / mark_unread / archive / unarchive / delete")
+
+
 def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     install_ipv4_preference()
     settings = custom_settings or load_settings()
@@ -462,10 +472,25 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
                 force_refresh=refresh,
             )
         except FetchError:
-            return {"logged_in": False, "count": 0, "bvids": [], "bvid_to_aid": {}}
+            return {
+                "logged_in": False,
+                "count": 0,
+                "summarized_count": 0,
+                "bvids": [],
+                "bvid_to_aid": {},
+                "preview": [],
+            }
         except Exception as exc:  # noqa: BLE001
             logger.warning("watch-later ids fetch failed: %s", exc)
-            return {"logged_in": True, "count": 0, "bvids": [], "bvid_to_aid": {}, "error": str(exc)}
+            return {
+                "logged_in": True,
+                "count": 0,
+                "summarized_count": 0,
+                "bvids": [],
+                "bvid_to_aid": {},
+                "preview": [],
+                "error": str(exc),
+            }
 
         bvids = [str(it["bvid"]) for it in items if it.get("bvid")]
         bvid_to_aid = {
@@ -473,11 +498,35 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             for it in items
             if it.get("bvid") and it.get("aid")
         }
+        pairs = [(b, 1) for b in bvids]
+        status_map = store.get_existing_status_map(pairs)
+        active_set = set(ACTIVE_STATUSES)
+        summarized_count = 0
+        preview: list[dict[str, Any]] = []
+        for it in items:
+            bvid = str(it.get("bvid") or "")
+            ex = status_map.get((bvid, 1)) if bvid else None
+            st = ex.get("status") if ex else None
+            if st == "SUCCEEDED":
+                summarized_count += 1
+            if len(preview) < 4 and st != "SUCCEEDED" and st not in active_set:
+                preview.append(
+                    {
+                        "bvid": bvid,
+                        "index": it.get("index"),
+                        "title": it.get("title") or bvid,
+                        "author": it.get("author") or "",
+                        "duration_str": it.get("duration_str") or "",
+                        "cover": it.get("cover") or "",
+                    }
+                )
         return {
             "logged_in": True,
             "count": len(bvids),
+            "summarized_count": summarized_count,
             "bvids": bvids,
             "bvid_to_aid": bvid_to_aid,
+            "preview": preview,
         }
 
     @app.post("/api/bilibili/watch-later/remove", dependencies=[Depends(require_auth)])
@@ -629,10 +678,11 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     @app.get("/api/tasks", dependencies=[Depends(require_auth)])
     def list_tasks(
         q: str = Query(default="", description="按标题/UP主/BV号/分类/结论搜索"),
-        status_filter: str = Query(default="", alias="status", description="状态过滤，支持 ACTIVE / ARCHIVED"),
+        status_filter: str = Query(default="", alias="status", description="状态过滤，支持 ACTIVE / FAILED / ARCHIVED"),
         style: str = Query(default="", description="内容分类过滤"),
         author: str = Query(default="", description="UP主过滤"),
         min_score: Optional[int] = Query(default=None, ge=1, le=10, description="最低 AI 价值评分"),
+        read_state: str = Query(default="", description="阅读状态过滤：unread / read"),
         sort: str = Query(default="newest", description="排序方式：newest / score_desc / oldest"),
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
@@ -645,18 +695,102 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             style=style,
             author=author,
             min_score=min_score,
+            read_state=read_state,
             sort=sort_norm,
             limit=limit,
             offset=offset,
         )
         return {"total": total, "items": [_attach_insight_summary(t) for t in items]}
 
+    @app.post("/api/tasks/mark-all-read", dependencies=[Depends(require_auth)])
+    def mark_all_tasks_read() -> dict[str, Any]:
+        updated = store.mark_all_read()
+        logger.info("mark-all-read updated=%d", updated)
+        return {"updated": updated}
+
+    @app.post("/api/tasks/batch-action", dependencies=[Depends(require_auth)])
+    def batch_task_action(req: BatchActionRequest) -> dict[str, Any]:
+        action = req.action.strip().lower()
+        if action not in {"mark_read", "mark_unread", "archive", "unarchive", "delete"}:
+            raise HTTPException(status_code=400, detail=f"不支持的批量操作: {req.action}")
+
+        seen: set[str] = set()
+        updated_ids: list[str] = []
+        skipped_ids: list[str] = []
+
+        for raw_id in req.task_ids:
+            tid = str(raw_id or "").strip()
+            if not tid or tid in seen:
+                continue
+            seen.add(tid)
+            task = store.get_task(tid)
+            if not task:
+                skipped_ids.append(tid)
+                continue
+            is_active = task["status"] in ACTIVE_STATUSES
+            if action == "mark_read":
+                if task["status"] != "SUCCEEDED":
+                    skipped_ids.append(tid)
+                    continue
+                store.update_read_state(tid, is_read=True)
+                updated_ids.append(tid)
+            elif action == "mark_unread":
+                if task["status"] != "SUCCEEDED":
+                    skipped_ids.append(tid)
+                    continue
+                store.update_read_state(tid, is_read=False)
+                updated_ids.append(tid)
+            elif action == "archive":
+                if is_active:
+                    skipped_ids.append(tid)
+                    continue
+                store.update_task(tid, archived=True)
+                updated_ids.append(tid)
+            elif action == "unarchive":
+                store.update_task(tid, archived=False)
+                updated_ids.append(tid)
+            elif action == "delete":
+                if is_active:
+                    skipped_ids.append(tid)
+                    continue
+                _delete_task_and_files(task)
+                updated_ids.append(tid)
+
+        logger.info(
+            "batch-action action=%s updated=%d skipped=%d",
+            action,
+            len(updated_ids),
+            len(skipped_ids),
+        )
+        return {
+            "action": action,
+            "updated_count": len(updated_ids),
+            "skipped_count": len(skipped_ids),
+            "updated_ids": updated_ids,
+            "skipped_ids": skipped_ids,
+        }
+
     @app.get("/api/tasks/{task_id}", dependencies=[Depends(require_auth)])
     def get_task(task_id: str) -> dict[str, Any]:
         task = store.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail="任务不存在")
-        return task
+        return _attach_insight_summary(task)
+
+    @app.post("/api/tasks/{task_id}/read", dependencies=[Depends(require_auth)])
+    def update_task_read_state(task_id: str, req: UpdateReadStateRequest) -> dict[str, Any]:
+        if req.is_read is None and req.read_progress is None:
+            raise HTTPException(status_code=400, detail="请提供 is_read 或 read_progress")
+        task = store.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        updated = store.update_read_state(
+            task_id,
+            is_read=req.is_read,
+            read_progress=req.read_progress,
+        )
+        assert updated is not None
+        return {"task": _attach_insight_summary(updated)}
 
     @app.get("/api/tasks/{task_id}/result", dependencies=[Depends(require_auth)])
     def get_task_result(task_id: str) -> dict[str, Any]:
@@ -978,14 +1112,8 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         logger.info("task=%s unarchived bvid=%s", task_id, task.get("bvid") or "-")
         return {"task": updated}
 
-    @app.delete("/api/tasks/{task_id}", dependencies=[Depends(require_auth)])
-    def delete_task(task_id: str) -> dict[str, Any]:
-        task = store.get_task(task_id)
-        if not task:
-            raise HTTPException(status_code=404, detail="任务不存在")
-        if task["status"] in ACTIVE_STATUSES:
-            raise HTTPException(status_code=409, detail="进行中的任务无法删除，请先中止")
-
+    def _delete_task_and_files(task: dict[str, Any]) -> tuple[bool, bool]:
+        task_id = str(task["task_id"])
         notes_root = settings.notes_dir.resolve()
         removed_dir = False
         removed_file = False
@@ -1013,6 +1141,17 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
                             removed_file = True
             except OSError as exc:
                 logger.warning("task=%s failed to remove local files: %s", task_id, exc)
+        return removed_dir, removed_file
+
+    @app.delete("/api/tasks/{task_id}", dependencies=[Depends(require_auth)])
+    def delete_task(task_id: str) -> dict[str, Any]:
+        task = store.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if task["status"] in ACTIVE_STATUSES:
+            raise HTTPException(status_code=409, detail="进行中的任务无法删除，请先中止")
+
+        removed_dir, removed_file = _delete_task_and_files(task)
 
         logger.info(
             "task=%s deleted permanently bvid=%s removed_dir=%s removed_file=%s",

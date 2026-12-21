@@ -137,8 +137,28 @@ def test_db_insight_persistence_backfill_filters_and_facets(tmp_path: Path) -> N
     facets = store.get_facets(archived=False)
     assert facets["total"] == 2
     assert facets["scored_count"] == 2
+    assert facets["succeeded_count"] == 2
+    assert facets["high_score_count"] == 1
+    assert facets["active_count"] == 0
+    assert facets["failed_count"] == 0
     assert {s["name"]: s["count"] for s in facets["styles"]} == {"动漫杂谈": 1, "科技评测": 1}
     assert {a["name"]: a["count"] for a in facets["authors"]} == {"瓶子君152": 1, "柴知道": 1}
+
+    # NEEDS_ASR & TIMED_OUT should align with FAILED filter and failed_count
+    t3 = store.create_task(
+        source="BV1CCC333333",
+        canonical_url="https://www.bilibili.com/video/BV1CCC333333",
+        bvid="BV1CCC333333",
+        part=1,
+        cli="paseo",
+        model=None,
+        prompt="auto",
+        title="无字幕测试",
+    )
+    store.update_task(t3["task_id"], status="NEEDS_ASR")
+    failed_total, failed_items = store.list_tasks(status="FAILED")
+    assert failed_total == 1 and failed_items[0]["task_id"] == t3["task_id"]
+    assert store.get_facets(archived=False)["failed_count"] == 1
 
 
 def test_collection_url_detection_and_ssrf_guard() -> None:
@@ -418,6 +438,8 @@ def test_watch_later_client_and_api(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert r_ids.json()["logged_in"] is True
     assert r_ids.json()["bvids"] == ["BV1WL0000002"]
     assert r_ids.json()["bvid_to_aid"] == {"BV1WL0000002": 1002}
+    assert r_ids.json()["summarized_count"] == 1
+    assert r_ids.json()["preview"] == []
 
     r_wl = client.get("/api/bilibili/watch-later")
     assert r_wl.status_code == 200
@@ -434,3 +456,113 @@ def test_watch_later_client_and_api(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     # Reject empty remove request
     assert client.post("/api/bilibili/watch-later/remove", json={}).status_code == 400
     invalidate_watch_later_cache()
+
+
+def test_read_state_progress_mark_all_and_batch_actions(tmp_path: Path) -> None:
+    client, store, notes_dir = _make_client(tmp_path)
+
+    d1 = notes_dir / "20261220_BV1READ00001"
+    d1.mkdir(parents=True)
+    (d1 / "summary_auto.md").write_text("# Report 1\n", encoding="utf-8")
+
+    t1 = store.create_task(
+        source="BV1READ00001",
+        canonical_url="https://www.bilibili.com/video/BV1READ00001",
+        bvid="BV1READ00001",
+        part=1,
+        cli="paseo",
+        model=None,
+        prompt="auto",
+        task_dir=str(d1),
+        title="报告 1",
+    )
+    store.update_task(t1["task_id"], status="SUCCEEDED", summary_path=str(d1 / "summary_auto.md"))
+
+    t2 = store.create_task(
+        source="BV1READ00002",
+        canonical_url="https://www.bilibili.com/video/BV1READ00002",
+        bvid="BV1READ00002",
+        part=1,
+        cli="paseo",
+        model=None,
+        prompt="auto",
+        title="报告 2",
+    )
+    store.update_task(t2["task_id"], status="SUCCEEDED")
+
+    t3 = store.create_task(
+        source="BV1READ00003",
+        canonical_url="https://www.bilibili.com/video/BV1READ00003",
+        bvid="BV1READ00003",
+        part=1,
+        cli="paseo",
+        model=None,
+        prompt="auto",
+        title="执行中任务",
+    )
+    store.update_task(t3["task_id"], status="SUMMARIZING")
+
+    # Both completed tasks default to unread
+    facets = client.get("/api/tasks/facets").json()
+    assert facets["unread_count"] == 2
+    unread_list = client.get("/api/tasks?read_state=unread").json()
+    assert unread_list["total"] == 2
+
+    # Partial progress keeps unread, >=85% auto-marks read
+    r_mid = client.post(f"/api/tasks/{t1['task_id']}/read", json={"read_progress": 42.5})
+    assert r_mid.status_code == 200
+    assert r_mid.json()["task"]["is_read"] is False
+    assert r_mid.json()["task"]["read_progress"] == 42.5
+
+    r_auto = client.post(f"/api/tasks/{t1['task_id']}/read", json={"read_progress": 88.0})
+    assert r_auto.status_code == 200
+    assert r_auto.json()["task"]["is_read"] is True
+    assert client.get("/api/tasks/facets").json()["unread_count"] == 1
+
+    # Explicit mark unread resets progress to 0
+    r_un = client.post(f"/api/tasks/{t1['task_id']}/read", json={"is_read": False})
+    assert r_un.status_code == 200
+    assert r_un.json()["task"]["is_read"] is False
+    assert r_un.json()["task"]["read_progress"] == 0.0
+
+    # Mark all read marks all non-archived succeeded unread tasks
+    r_all = client.post("/api/tasks/mark-all-read")
+    assert r_all.status_code == 200
+    assert r_all.json()["updated"] == 2
+    assert client.get("/api/tasks/facets").json()["unread_count"] == 0
+
+    # Batch actions: mark_unread, archive (skips active), unarchive, delete (removes local dir & skips active)
+    r_bu = client.post(
+        "/api/tasks/batch-action",
+        json={"task_ids": [t1["task_id"], t2["task_id"], t3["task_id"]], "action": "mark_unread"},
+    )
+    assert r_bu.status_code == 200
+    assert r_bu.json()["updated_count"] == 2
+    assert r_bu.json()["skipped_count"] == 1
+
+    r_ba = client.post(
+        "/api/tasks/batch-action",
+        json={"task_ids": [t2["task_id"], t3["task_id"]], "action": "archive"},
+    )
+    assert r_ba.status_code == 200
+    assert r_ba.json()["updated_count"] == 1
+    assert r_ba.json()["skipped_count"] == 1
+    assert store.get_task(t2["task_id"])["archived"] is True
+
+    r_bua = client.post(
+        "/api/tasks/batch-action",
+        json={"task_ids": [t2["task_id"]], "action": "unarchive"},
+    )
+    assert r_bua.status_code == 200
+    assert store.get_task(t2["task_id"])["archived"] is False
+
+    r_bd = client.post(
+        "/api/tasks/batch-action",
+        json={"task_ids": [t1["task_id"], t3["task_id"]], "action": "delete"},
+    )
+    assert r_bd.status_code == 200
+    assert r_bd.json()["updated_count"] == 1
+    assert r_bd.json()["skipped_count"] == 1
+    assert store.get_task(t1["task_id"]) is None
+    assert not d1.exists()
+    assert store.get_task(t3["task_id"]) is not None

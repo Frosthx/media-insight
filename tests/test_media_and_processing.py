@@ -117,7 +117,9 @@ def test_config_handles_blank_numeric_env_vars(monkeypatch) -> None:
     monkeypatch.setenv("MEDIA_INSIGHT_MEDIA_TTL_DAYS", "")
     settings = load_settings()
     assert settings.port == 8787
-    assert settings.timeout == 600
+    assert settings.timeout == 1800
+    assert settings.idle_timeout == 900
+    assert settings.ocr_max_duration == 0
     assert settings.media_ttl_days == 3.0
 
 
@@ -139,12 +141,16 @@ def test_mlx_asr_runs_in_isolated_subprocess_and_supports_cancel(tmp_path: Path,
         duration_seconds: float | None = None,
         is_canceled=None,
         on_pid=None,
+        on_progress=None,
     ):
         assert audio_path == audio
         assert "mlx_whisper" not in sys.modules
         if on_pid:
             on_pid(424242)
             on_pid(None)
+        if on_progress:
+            for pct in (1, 5, 10, 20, 22, 41, 65, 82, 95):
+                on_progress(pct, pct * 10.0, 1000.0)
         return {
             "language": "zh",
             "segments": [
@@ -156,11 +162,15 @@ def test_mlx_asr_runs_in_isolated_subprocess_and_supports_cancel(tmp_path: Path,
     monkeypatch.setattr(mlx_asr, "_ensure_hf_endpoint", lambda _m: None)
     monkeypatch.setattr(mlx_asr, "_run_mlx_transcribe_subprocess", _fake_subproc)
 
+    log_msgs: list[str] = []
+    live_msgs: list[str] = []
     t = mlx_asr.MlxWhisperTranscriber(model_repo="mlx-community/whisper-large-v3-turbo")
     srt_path, stats = t.transcribe_with_stats(
         audio_path=audio,
         output_dir=tmp_path,
         language="zh",
+        progress_cb=log_msgs.append,
+        live_progress_cb=live_msgs.append,
         on_pid=seen_pids.append,
     )
     assert seen_pids == [424242, None]
@@ -168,3 +178,30 @@ def test_mlx_asr_runs_in_isolated_subprocess_and_supports_cancel(tmp_path: Path,
     assert "隔离进程测试字幕" in srt_path.read_text(encoding="utf-8")
     assert stats["segments"] == 1
     assert "mlx_whisper" not in sys.modules
+    # Logs only emit start + 20/40/60/80 milestones (no spam)
+    milestone_logs = [m for m in log_msgs if "本地 ASR 进度" in m]
+    assert len(milestone_logs) == 4
+    assert all(f"{p}%" in m for p, m in zip((20, 40, 60, 80), milestone_logs))
+    # Live UI progress updates in-place with formatted percentage & timestamps
+    assert any("本地转写中 1%" in m for m in live_msgs)
+    assert any("本地转写中 82%" in m for m in live_msgs)
+
+
+def test_mlx_asr_uses_local_hf_snapshot_offline(tmp_path: Path, monkeypatch) -> None:
+    from core.transcribers import mlx_asr
+
+    snap = tmp_path / "models--mlx-community--whisper-large-v3-turbo" / "snapshots" / "abc123"
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text("{}", encoding="utf-8")
+    (snap / "weights.safetensors").write_bytes(b"fake")
+
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+
+    found = mlx_asr._find_cached_hf_snapshot("mlx-community/whisper-large-v3-turbo")
+    assert found == snap
+
+    mlx_asr._ensure_hf_endpoint("mlx-community/whisper-large-v3-turbo")
+    assert mlx_asr.os.environ.get("HF_HUB_OFFLINE") == "1"
+    assert mlx_asr.os.environ.get("HF_HUB_DISABLE_TELEMETRY") == "1"

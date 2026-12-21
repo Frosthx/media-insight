@@ -47,15 +47,27 @@ export const state = {
   tasks: [],
   totalTasks: 0,
   selectedId: null,
+  selectedTaskObj: null,
   selectedResult: null,
   selectedEvents: [],
   statusFilter: "",
+  readStateFilter: "",
   styleFilter: "",
   authorFilter: "",
   minScore: "",
   sort: "newest",
   query: "",
-  facets: { styles: [], authors: [], total: 0, scored_count: 0 },
+  facets: {
+    styles: [],
+    authors: [],
+    total: 0,
+    scored_count: 0,
+    succeeded_count: 0,
+    high_score_count: 0,
+    active_count: 0,
+    failed_count: 0,
+    unread_count: 0,
+  },
   config: {
     prompts: ["auto"],
     clis: ["paseo"],
@@ -69,15 +81,19 @@ export const state = {
   showToc: null,
   lastLandscape: isLandscape(),
   lastListKey: "",
+  lastHomeKey: "",
   lastDetailKey: "",
   lastRenderedId: null,
   listScrollY: 0,
+  homeScrollY: 0,
   rerunTaskId: null,
   detailTab: "report",
   biliAuth: null,
   watchLaterBvids: new Set(),
   watchLaterAidMap: new Map(),
   watchLaterCount: null,
+  watchLaterSummarizedCount: 0,
+  watchLaterPreview: [],
   qrPollTimer: null,
   qrSessionId: 0,
   listSeq: 0,
@@ -219,6 +235,27 @@ export function fmtSec(sec) {
   const r = s % 60;
   const pad = (n) => String(n).padStart(2, "0");
   return h > 0 ? `${pad(h)}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
+}
+
+export function liveElapsedSec(task) {
+  if (!task) return 0;
+  const stored = Number(task.elapsed_seconds || 0);
+  if (ACTIVE_SET.has(task.status) && task.status !== "QUEUED" && task.started_at) {
+    const startedMs = Date.parse(task.started_at);
+    if (Number.isFinite(startedMs)) {
+      const live = Math.max(0, (Date.now() - startedMs) / 1000);
+      return Math.round(Math.max(stored, live));
+    }
+  }
+  return Math.round(stored);
+}
+
+export function activeStatusLabel(task) {
+  if (!task) return "";
+  if (task.status === "TRANSCRIBING" && task.progress_detail && String(task.progress_detail).includes("%")) {
+    return String(task.progress_detail);
+  }
+  return (STATUS_MAP[task.status] && STATUS_MAP[task.status][0]) || task.status;
 }
 
 export function shortContentStyle(s) {

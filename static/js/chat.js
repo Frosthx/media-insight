@@ -4,10 +4,12 @@ import { $, api, esc, state, toast } from "./state.js";
 const chatState = {
   open: false,
   taskId: null,
+  taskTitle: "",
   agentId: null,
   status: "none", // none | idle | running | archived | unavailable
   messages: [],
   pendingUserMsg: null,
+  baselineAssistantCount: 0,
   quote: "",
   pollTimer: null,
   reqSeq: 0,
@@ -15,7 +17,205 @@ const chatState = {
   lastSig: "",
   selectionQuote: "",
   getCurrentTask: null,
+  onJumpToTaskChat: null,
 };
+
+const bgWatches = new Map(); // taskId -> { taskId, title, baselineAssistantCount, timer, inFlight }
+const unreadChatReplies = new Set();
+
+function countAssistantMessages(msgs) {
+  if (!Array.isArray(msgs)) return 0;
+  return msgs.filter((m) => m && m.role === "assistant" && String(m.text || "").trim()).length;
+}
+
+function summarizeReplyPreview(raw) {
+  const cleaned = String(raw || "")
+    .replace(/```[\s\S]*?```/g, " [代码] ")
+    .replace(/[#>*_`~\[\]()]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "已生成新的追问回复，点击查看详情";
+  return cleaned.length > 48 ? `${cleaned.slice(0, 48)}…` : cleaned;
+}
+
+export function syncChatButtonBadge(taskIdOverride = null) {
+  const btn = $("btnOpenChat");
+  if (!btn) return;
+  const curId = taskIdOverride || chatState.getCurrentTask?.()?.task_id || null;
+  const isThinking = Boolean(curId && bgWatches.has(curId));
+  const hasUnread = Boolean(curId && !isThinking && unreadChatReplies.has(curId));
+
+  btn.classList.toggle("is-thinking", isThinking);
+  btn.classList.toggle("has-unread", hasUnread);
+  if (isThinking) {
+    btn.innerHTML = '<span class="chat-btn-pulse" aria-hidden="true"></span><span>思考中…</span>';
+    btn.title = "Paseo 正在后台生成追问回复，点击可随时打开查看";
+  } else if (hasUnread) {
+    btn.innerHTML = '✦ 追问<span class="chat-btn-dot" aria-hidden="true"></span>';
+    btn.title = "有新的 AI 追问回复，点击查看";
+  } else {
+    btn.textContent = "✦ 追问";
+    btn.title = "基于 Paseo 持久化会话继续追问这篇研报";
+  }
+}
+
+function dismissChatNotify(taskId) {
+  const stack = $("chatNotifyStack");
+  if (!stack || !taskId) return;
+  stack.querySelectorAll(`[data-notify-task="${CSS.escape(taskId)}"]`).forEach((el) => {
+    if (el._dismissTimer) clearTimeout(el._dismissTimer);
+    el.remove();
+  });
+}
+
+function showChatReplyNotification(taskId, title, previewText) {
+  const stack = $("chatNotifyStack");
+  if (!stack) return;
+  dismissChatNotify(taskId);
+
+  const card = document.createElement("div");
+  card.className = "chat-notify-card";
+  card.dataset.notifyTask = taskId;
+  card.innerHTML = `
+    <div class="chat-notify-body">
+      <div class="chat-notify-head">
+        <span class="chat-notify-badge">✦ 追问已回复</span>
+        <span class="chat-notify-title" title="${esc(title)}">${esc(title || "研报追问")}</span>
+      </div>
+      <div class="chat-notify-preview">${esc(previewText)}</div>
+    </div>
+    <div class="chat-notify-actions">
+      <button type="button" class="sm primary-outline chat-notify-open">查看</button>
+      <button type="button" class="chat-notify-close" aria-label="关闭提醒">✕</button>
+    </div>`;
+
+  const removeCard = () => {
+    if (card._dismissTimer) clearTimeout(card._dismissTimer);
+    card.classList.remove("show");
+    setTimeout(() => card.remove(), 220);
+  };
+
+  const armTimer = () => {
+    if (card._dismissTimer) clearTimeout(card._dismissTimer);
+    card._dismissTimer = setTimeout(removeCard, 7200);
+  };
+
+  card.addEventListener("mouseenter", () => {
+    if (card._dismissTimer) clearTimeout(card._dismissTimer);
+  });
+  card.addEventListener("mouseleave", armTimer);
+
+  card.querySelector(".chat-notify-close")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    removeCard();
+  });
+
+  const openTarget = () => {
+    removeCard();
+    unreadChatReplies.delete(taskId);
+    syncChatButtonBadge();
+    if (chatState.onJumpToTaskChat) chatState.onJumpToTaskChat(taskId);
+  };
+  card.querySelector(".chat-notify-open")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    openTarget();
+  });
+  card.addEventListener("click", openTarget);
+
+  stack.appendChild(card);
+  requestAnimationFrame(() => card.classList.add("show"));
+  armTimer();
+}
+
+function stopBackgroundWatch(taskId) {
+  const entry = bgWatches.get(taskId);
+  if (!entry) return;
+  if (entry.timer) clearTimeout(entry.timer);
+  bgWatches.delete(taskId);
+  syncChatButtonBadge();
+}
+
+async function pollBackgroundWatch(taskId) {
+  const entry = bgWatches.get(taskId);
+  if (!entry || entry.inFlight || document.hidden) return;
+  if (chatState.open && chatState.taskId === taskId) {
+    stopBackgroundWatch(taskId);
+    return;
+  }
+  entry.inFlight = true;
+  try {
+    const data = await api(`/api/tasks/${encodeURIComponent(taskId)}/chat`);
+    if (!bgWatches.has(taskId)) return;
+    const status = data?.status || "none";
+    const msgs = Array.isArray(data?.messages) ? data.messages : [];
+    const assistantCnt = countAssistantMessages(msgs);
+
+    if (status === "running") {
+      entry.timer = setTimeout(() => pollBackgroundWatch(taskId), 2000);
+      return;
+    }
+
+    stopBackgroundWatch(taskId);
+    if (chatState.open && chatState.taskId === taskId) {
+      fetchTaskChat(taskId, true);
+      return;
+    }
+    if (assistantCnt > entry.baselineAssistantCount) {
+      const latestAssistant = [...msgs].reverse().find((m) => m.role === "assistant" && String(m.text || "").trim());
+      unreadChatReplies.add(taskId);
+      syncChatButtonBadge();
+      showChatReplyNotification(
+        taskId,
+        entry.title,
+        summarizeReplyPreview(latestAssistant?.text || "")
+      );
+    }
+  } catch (e) {
+    if (!e.isAbort && bgWatches.has(taskId)) {
+      entry.timer = setTimeout(() => pollBackgroundWatch(taskId), 3500);
+    }
+  } finally {
+    entry.inFlight = false;
+  }
+}
+
+function startBackgroundWatch(taskId, title, baselineAssistantCount) {
+  if (!taskId) return;
+  const existing = bgWatches.get(taskId);
+  if (existing) {
+    existing.title = title || existing.title;
+    existing.baselineAssistantCount = Math.min(existing.baselineAssistantCount, baselineAssistantCount);
+    syncChatButtonBadge();
+    return;
+  }
+  const entry = {
+    taskId,
+    title: title || "研报追问",
+    baselineAssistantCount: Number(baselineAssistantCount || 0),
+    timer: null,
+    inFlight: false,
+  };
+  bgWatches.set(taskId, entry);
+  syncChatButtonBadge();
+  if (!document.hidden) {
+    entry.timer = setTimeout(() => pollBackgroundWatch(taskId), 1800);
+  }
+}
+
+function handoffCurrentToBackgroundIfRunning() {
+  if (
+    chatState.taskId &&
+    (chatState.status === "running" || chatState.sending || chatState.pendingUserMsg)
+  ) {
+    const task =
+      state.tasks.find((t) => t.task_id === chatState.taskId) ||
+      (state.selectedTaskObj?.task_id === chatState.taskId ? state.selectedTaskObj : null);
+    const title = task?.title || chatState.taskTitle || "研报追问";
+    const baseline =
+      chatState.baselineAssistantCount || countAssistantMessages(chatState.messages);
+    startBackgroundWatch(chatState.taskId, title, baseline);
+  }
+}
 
 function isMobileSelectionUi() {
   return window.innerWidth <= 860 || Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
@@ -208,11 +408,13 @@ export function isChatOpen() {
 }
 
 export function closeTaskChat() {
+  handoffCurrentToBackgroundIfRunning();
   chatState.open = false;
   stopChatPoll();
   $("chatDrawer")?.classList.remove("open");
   $("chatBackdrop")?.classList.remove("open");
   document.body.classList.remove("chat-drawer-open");
+  syncChatButtonBadge();
 }
 
 export async function openTaskChat(task, { quote = "" } = {}) {
@@ -220,13 +422,22 @@ export async function openTaskChat(task, { quote = "" } = {}) {
   hideSelectionAskBtn();
 
   const switched = chatState.taskId !== task.task_id;
+  if (switched) {
+    handoffCurrentToBackgroundIfRunning();
+  }
+  stopBackgroundWatch(task.task_id);
+  unreadChatReplies.delete(task.task_id);
+  dismissChatNotify(task.task_id);
+
   chatState.taskId = task.task_id;
+  chatState.taskTitle = task.title || task.bvid || "研报追问";
   chatState.open = true;
   if (switched) {
     chatState.agentId = task.paseo_agent_id || null;
     chatState.status = task.paseo_agent_id ? "idle" : "none";
     chatState.messages = [];
     chatState.pendingUserMsg = null;
+    chatState.baselineAssistantCount = 0;
     chatState.lastSig = "";
   }
   if (quote) {
@@ -235,6 +446,7 @@ export async function openTaskChat(task, { quote = "" } = {}) {
 
   renderQuoteBar();
   renderStatusUi();
+  syncChatButtonBadge(task.task_id);
   $("chatBackdrop")?.classList.add("open");
   $("chatDrawer")?.classList.add("open");
   document.body.classList.add("chat-drawer-open");
@@ -249,6 +461,7 @@ export async function openTaskChat(task, { quote = "" } = {}) {
 }
 
 export function syncChatWithTask(task) {
+  syncChatButtonBadge(task?.task_id || null);
   if (!chatState.open) return;
   if (!task || !task.task_id) {
     closeTaskChat();
@@ -425,8 +638,9 @@ function initChatDrawerResize() {
   });
 }
 
-export function initTaskChat({ getCurrentTask } = {}) {
+export function initTaskChat({ getCurrentTask, onJumpToTaskChat } = {}) {
   chatState.getCurrentTask = getCurrentTask || null;
+  chatState.onJumpToTaskChat = onJumpToTaskChat || null;
   initChatDrawerResize();
 
   $("btnChatClose")?.addEventListener("click", closeTaskChat);
@@ -441,6 +655,7 @@ export function initTaskChat({ getCurrentTask } = {}) {
 
   $("btnChatStop")?.addEventListener("click", async () => {
     if (!chatState.taskId) return;
+    stopBackgroundWatch(chatState.taskId);
     try {
       await api(`/api/tasks/${encodeURIComponent(chatState.taskId)}/chat/stop`, { method: "POST" });
       toast("已发送停止指令");
@@ -475,8 +690,11 @@ export function initTaskChat({ getCurrentTask } = {}) {
       : msg;
 
     chatState.sending = true;
+    chatState.baselineAssistantCount = countAssistantMessages(chatState.messages);
     chatState.pendingUserMsg = displayMsg;
     chatState.status = "running";
+    const sentTaskId = chatState.taskId;
+    const sentTitle = chatState.taskTitle;
     if ($("chatInput")) {
       $("chatInput").value = "";
       autoSizeChatInput();
@@ -486,25 +704,34 @@ export function initTaskChat({ getCurrentTask } = {}) {
     renderMessages(true);
 
     try {
-      const res = await api(`/api/tasks/${encodeURIComponent(chatState.taskId)}/chat`, {
+      const res = await api(`/api/tasks/${encodeURIComponent(sentTaskId)}/chat`, {
         method: "POST",
         body: JSON.stringify({ message: msg, quote: quote || null }),
       });
-      chatState.agentId = res.agent_id || chatState.agentId;
-      chatState.status = "running";
-      scheduleChatPoll();
+      if (chatState.taskId === sentTaskId) {
+        chatState.agentId = res.agent_id || chatState.agentId;
+        chatState.status = "running";
+      }
+      if (chatState.open && chatState.taskId === sentTaskId) {
+        scheduleChatPoll();
+      } else {
+        startBackgroundWatch(sentTaskId, sentTitle, chatState.baselineAssistantCount);
+      }
     } catch (e) {
-      chatState.pendingUserMsg = null;
-      chatState.status = chatState.agentId ? "idle" : "none";
-      if ($("chatInput")) {
-        $("chatInput").value = msg;
-        autoSizeChatInput();
+      stopBackgroundWatch(sentTaskId);
+      if (chatState.taskId === sentTaskId) {
+        chatState.pendingUserMsg = null;
+        chatState.status = chatState.agentId ? "idle" : "none";
+        if ($("chatInput")) {
+          $("chatInput").value = msg;
+          autoSizeChatInput();
+        }
+        if (quote) {
+          chatState.quote = quote;
+          renderQuoteBar();
+        }
+        renderMessages(false);
       }
-      if (quote) {
-        chatState.quote = quote;
-        renderQuoteBar();
-      }
-      renderMessages(false);
       toast(e.message || "发送追问失败");
     } finally {
       chatState.sending = false;
@@ -592,7 +819,19 @@ export function initTaskChat({ getCurrentTask } = {}) {
     { passive: true, capture: true }
   );
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) stopChatPoll();
-    else if (chatState.open && chatState.taskId) fetchTaskChat(chatState.taskId, true);
+    if (document.hidden) {
+      stopChatPoll();
+      for (const entry of bgWatches.values()) {
+        if (entry.timer) {
+          clearTimeout(entry.timer);
+          entry.timer = null;
+        }
+      }
+    } else {
+      if (chatState.open && chatState.taskId) fetchTaskChat(chatState.taskId, true);
+      for (const tid of Array.from(bgWatches.keys())) {
+        pollBackgroundWatch(tid);
+      }
+    }
   });
 }

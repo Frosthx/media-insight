@@ -38,6 +38,12 @@ RUNNING_STATUSES = (
     "FINALIZING",
 )
 
+FAILED_STATUSES = (
+    "FAILED",
+    "TIMED_OUT",
+    "NEEDS_ASR",
+)
+
 FRONTMATTER_KV_RE = re.compile(r"^([a-zA-Z0-9_]+):\s*(.+?)\s*$")
 
 
@@ -177,7 +183,10 @@ class TaskStore:
                     watch_recommendation TEXT,
                     top_motivation TEXT,
                     value_verdict TEXT,
-                    paseo_agent_id TEXT
+                    paseo_agent_id TEXT,
+                    is_read INTEGER NOT NULL DEFAULT 0,
+                    read_progress REAL NOT NULL DEFAULT 0,
+                    last_read_at TEXT
                 )
                 """
             )
@@ -200,6 +209,12 @@ class TaskStore:
                 conn.execute("ALTER TABLE tasks ADD COLUMN value_verdict TEXT")
             if "paseo_agent_id" not in cols:
                 conn.execute("ALTER TABLE tasks ADD COLUMN paseo_agent_id TEXT")
+            if "is_read" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0")
+            if "read_progress" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN read_progress REAL NOT NULL DEFAULT 0")
+            if "last_read_at" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN last_read_at TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_bvid ON tasks(bvid)")
@@ -209,6 +224,7 @@ class TaskStore:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_value_score ON tasks(value_score)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_author ON tasks(author)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_paseo_agent_id ON tasks(paseo_agent_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_is_read ON tasks(is_read)")
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row | None) -> Optional[dict[str, Any]]:
@@ -218,6 +234,17 @@ class TaskStore:
         d["reuse_transcript"] = bool(d.get("reuse_transcript"))
         d["enable_ocr"] = bool(d.get("enable_ocr", 0))
         d["archived"] = bool(d.get("archived", 0))
+        d["is_read"] = bool(d.get("is_read", 0))
+        d["read_progress"] = round(max(0.0, min(100.0, float(d.get("read_progress") or 0.0))), 1)
+        if d.get("status") in RUNNING_STATUSES and d.get("started_at"):
+            try:
+                started_dt = datetime.fromisoformat(str(d["started_at"]))
+                live_sec = max(0.0, (datetime.now() - started_dt).total_seconds())
+                stored_sec = float(d.get("elapsed_seconds") or 0.0)
+                if live_sec > stored_sec:
+                    d["elapsed_seconds"] = round(live_sec, 2)
+            except ValueError:
+                pass
         if d.get("status") == "SUCCEEDED" and any(
             d.get(k) not in (None, "")
             for k in ("value_score", "content_style", "watch_recommendation", "top_motivation")
@@ -511,6 +538,58 @@ class TaskStore:
             updated = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
         return self._row_to_dict(updated)
 
+    def update_read_state(
+        self,
+        task_id: str,
+        *,
+        is_read: Optional[bool] = None,
+        read_progress: Optional[float] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Update per-task read status and reading scroll progress (0..100)."""
+        now = now_iso()
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if not row:
+                return None
+            cur_read = bool(row["is_read"])
+            cur_prog = float(row["read_progress"] or 0.0)
+
+            next_read = cur_read
+            next_prog = cur_prog
+
+            if is_read is not None:
+                next_read = bool(is_read)
+                if next_read:
+                    next_prog = 100.0 if read_progress is None else max(0.0, min(100.0, float(read_progress)))
+                else:
+                    next_prog = 0.0 if read_progress is None else max(0.0, min(100.0, float(read_progress)))
+            elif read_progress is not None:
+                clamped = round(max(0.0, min(100.0, float(read_progress))), 1)
+                next_prog = clamped
+                if clamped >= 85.0:
+                    next_read = True
+
+            conn.execute(
+                "UPDATE tasks SET is_read = ?, read_progress = ?, last_read_at = ? WHERE task_id = ?",
+                (1 if next_read else 0, round(next_prog, 1), now, task_id),
+            )
+            updated = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        return self._row_to_dict(updated)
+
+    def mark_all_read(self) -> int:
+        """Mark all non-archived succeeded unread tasks as read."""
+        now = now_iso()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET is_read = 1, read_progress = 100.0, last_read_at = ?
+                WHERE archived = 0 AND status = 'SUCCEEDED' AND is_read = 0
+                """,
+                (now,),
+            )
+            return int(cur.rowcount or 0)
+
     def list_tasks(
         self,
         query: str = "",
@@ -518,6 +597,7 @@ class TaskStore:
         style: str = "",
         author: str = "",
         min_score: Optional[int] = None,
+        read_state: str = "",
         sort: str = "newest",
         limit: int = 100,
         offset: int = 0,
@@ -543,6 +623,10 @@ class TaskStore:
                 placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
                 clauses.append(f"status IN ({placeholders})")
                 params.extend(ACTIVE_STATUSES)
+            elif st == "FAILED":
+                placeholders = ",".join("?" for _ in FAILED_STATUSES)
+                clauses.append(f"status IN ({placeholders})")
+                params.extend(FAILED_STATUSES)
             elif st:
                 clauses.append("status = ?")
                 params.append(st)
@@ -560,6 +644,12 @@ class TaskStore:
         if min_score is not None:
             clauses.append("value_score >= ?")
             params.append(int(min_score))
+
+        rs = read_state.strip().lower()
+        if rs == "unread":
+            clauses.append("status = 'SUCCEEDED' AND is_read = 0")
+        elif rs == "read":
+            clauses.append("status = 'SUCCEEDED' AND is_read = 1")
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sort_key = (sort or "newest").strip().lower()
@@ -584,6 +674,8 @@ class TaskStore:
     def get_facets(self, archived: bool = False) -> dict[str, Any]:
         """Return distinct styles, authors, and summary counts for sidebar filtering."""
         arch_val = 1 if archived else 0
+        active_ph = ",".join("?" for _ in ACTIVE_STATUSES)
+        failed_ph = ",".join("?" for _ in FAILED_STATUSES)
         with self._lock, self._connect() as conn:
             total = int(
                 conn.execute(
@@ -595,6 +687,35 @@ class TaskStore:
                 conn.execute(
                     "SELECT COUNT(*) FROM tasks WHERE archived = ? AND value_score IS NOT NULL",
                     (arch_val,),
+                ).fetchone()[0]
+            )
+            succeeded_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM tasks WHERE archived = ? AND status = 'SUCCEEDED'",
+                    (arch_val,),
+                ).fetchone()[0]
+            )
+            high_score_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM tasks WHERE archived = ? AND status = 'SUCCEEDED' AND value_score >= 8",
+                    (arch_val,),
+                ).fetchone()[0]
+            )
+            active_count = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM tasks WHERE archived = 0 AND status IN ({active_ph})",
+                    ACTIVE_STATUSES,
+                ).fetchone()[0]
+            )
+            failed_count = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM tasks WHERE archived = 0 AND status IN ({failed_ph})",
+                    FAILED_STATUSES,
+                ).fetchone()[0]
+            )
+            unread_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM tasks WHERE archived = 0 AND status = 'SUCCEEDED' AND is_read = 0",
                 ).fetchone()[0]
             )
             style_rows = conn.execute(
@@ -621,6 +742,11 @@ class TaskStore:
         return {
             "total": total,
             "scored_count": scored_count,
+            "succeeded_count": succeeded_count,
+            "high_score_count": high_score_count,
+            "active_count": active_count,
+            "failed_count": failed_count,
+            "unread_count": unread_count,
             "styles": [{"name": str(r["name"]), "count": int(r["cnt"])} for r in style_rows],
             "authors": [{"name": str(r["name"]), "count": int(r["cnt"])} for r in author_rows],
         }

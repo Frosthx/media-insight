@@ -65,9 +65,9 @@ class PipelineConfig:
     explicit_cookies_file: Optional[str] = None
     cookies_from_browser: Optional[str] = "edge"
     heartbeat_interval: int = 15
-    idle_timeout: int = 180
-    timeout: int = 600
-    ocr_max_duration: int = 3600
+    idle_timeout: int = 900
+    timeout: int = 1800
+    ocr_max_duration: int = 0
     allow_custom_prompt_path: bool = False
     on_demand_cookie_refresh: bool = True
     notes_dir: Optional[Path] = None
@@ -450,6 +450,7 @@ def run_media_pipeline(
                         cookies_from_browser=config.cookies_from_browser,
                         cache_dir=config.media_cache_dir,
                         progress_cb=lambda msg: tracker.emit(stage="asr", event_type="progress", detail=msg),
+                        live_progress_cb=lambda detail: _emit_progress(progress_detail=detail),
                         is_canceled=hooks.is_canceled,
                         on_pid=tracker.set_pid,
                     )
@@ -494,7 +495,7 @@ def run_media_pipeline(
                     srt_path, asr_stats = asr_result
                     base_source = "local_asr"
                     tracker.set_artifact("raw_subtitle", srt_path)
-                    cache_note = "（命中缓存）" if asr_stats.get("audio_cache_hit") else ""
+                    cache_note = "（命中音频缓存）" if asr_stats.get("audio_cache_hit") else ""
                     tracker.emit(
                         stage="asr",
                         event_type="stage_done",
