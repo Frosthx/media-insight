@@ -518,7 +518,7 @@ class TaskStore:
         now = now_iso()
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM tasks WHERE status = 'QUEUED' ORDER BY created_at ASC LIMIT 1"
+                "SELECT * FROM tasks WHERE status = 'QUEUED' ORDER BY created_at ASC, rowid ASC LIMIT 1"
             ).fetchone()
             if row is None:
                 return None
