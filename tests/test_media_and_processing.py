@@ -390,3 +390,40 @@ def test_pipeline_hardsub_fast_track_and_quality_fallback(tmp_path: Path, monkey
         run_label="test",
     )
     assert out_low is None
+
+
+def test_mlx_asr_subprocess_aborts_on_progress_stall(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+    import sys
+    import pytest
+    from core.transcribers import mlx_asr
+
+    audio = tmp_path / "stall.wav"
+    audio.write_bytes(b"RIFF0000WAVE")
+
+    real_popen = subprocess.Popen
+
+    def _hanging_popen(_cmd, **kwargs):
+        # Emit one progress tick at 7%, then hang indefinitely to simulate a stalled Whisper decoder
+        script = (
+            "import json, time; "
+            "print(json.dumps({'type':'progress','pct':7,'done_sec':420.0,'total_sec':6000.0}), flush=True); "
+            "time.sleep(30)"
+        )
+        return real_popen([sys.executable, "-c", script], **kwargs)
+
+    monkeypatch.setattr(mlx_asr.importlib.util, "find_spec", lambda _name: object())
+    monkeypatch.setattr(mlx_asr.subprocess, "Popen", _hanging_popen)
+
+    seen_pids: list[int | None] = []
+    with pytest.raises(RuntimeError, match="进度停滞超时.*7%"):
+        mlx_asr._run_mlx_transcribe_subprocess(
+            audio_path=audio,
+            model_repo="mlx-community/whisper-large-v3-turbo",
+            language="zh",
+            initial_prompt=None,
+            duration_seconds=6000.0,
+            on_pid=seen_pids.append,
+            stall_timeout_sec=0.8,
+        )
+    assert len(seen_pids) == 2 and seen_pids[0] is not None and seen_pids[1] is None

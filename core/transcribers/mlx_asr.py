@@ -274,6 +274,7 @@ def _run_mlx_transcribe_subprocess(
     is_canceled: Optional[Callable[[], bool]] = None,
     on_pid: Optional[Callable[[Optional[int]], None]] = None,
     on_progress: Optional[Callable[[int, float, float], None]] = None,
+    stall_timeout_sec: Optional[float] = None,
 ) -> dict[str, Any]:
     """Run mlx_whisper.transcribe in an isolated short-lived subprocess so macOS
     reclaims 100% of Metal IOAccelerator VRAM when transcription finishes."""
@@ -332,6 +333,14 @@ def _run_mlx_transcribe_subprocess(
             str(res_path),
         ]
         timeout_sec = max(900.0, min(3600.0, float(duration_seconds or 0.0) * 2.0 + 300.0))
+        if stall_timeout_sec is None:
+            env_stall = (os.environ.get("MEDIA_INSIGHT_ASR_STALL_TIMEOUT") or "").strip()
+            try:
+                stall_timeout = float(env_stall) if env_stall else 600.0
+            except ValueError:
+                stall_timeout = 600.0
+        else:
+            stall_timeout = float(stall_timeout_sec)
         start_mono = time.monotonic()
 
         proc = subprocess.Popen(
@@ -350,6 +359,12 @@ def _run_mlx_transcribe_subprocess(
 
         stdout_tail: list[str] = []
         stderr_tail: list[str] = []
+        progress_lock = threading.Lock()
+        progress_state: dict[str, float] = {
+            "last_mono": start_mono,
+            "done_sec": -1.0,
+            "pct": -1.0,
+        }
 
         def _drain_stdout() -> None:
             assert proc is not None and proc.stdout is not None
@@ -361,12 +376,17 @@ def _run_mlx_transcribe_subprocess(
                     if line.startswith("{") and '"type"' in line:
                         try:
                             ev = json.loads(line)
-                            if isinstance(ev, dict) and ev.get("type") == "progress" and on_progress is not None:
-                                on_progress(
-                                    int(ev.get("pct") or 0),
-                                    float(ev.get("done_sec") or 0.0),
-                                    float(ev.get("total_sec") or 0.0),
-                                )
+                            if isinstance(ev, dict) and ev.get("type") == "progress":
+                                pct_v = int(ev.get("pct") or 0)
+                                done_v = float(ev.get("done_sec") or 0.0)
+                                total_v = float(ev.get("total_sec") or 0.0)
+                                with progress_lock:
+                                    if done_v > progress_state["done_sec"] or pct_v > progress_state["pct"]:
+                                        progress_state["last_mono"] = time.monotonic()
+                                        progress_state["done_sec"] = max(progress_state["done_sec"], done_v)
+                                        progress_state["pct"] = max(progress_state["pct"], float(pct_v))
+                                if on_progress is not None:
+                                    on_progress(pct_v, done_v, total_v)
                                 continue
                         except (ValueError, TypeError):
                             pass
@@ -402,9 +422,18 @@ def _run_mlx_transcribe_subprocess(
                 proc.wait(timeout=0.4)
                 break
             except subprocess.TimeoutExpired:
-                if (time.monotonic() - start_mono) >= timeout_sec:
+                now = time.monotonic()
+                if (now - start_mono) >= timeout_sec:
                     _terminate_proc_group(proc)
                     raise RuntimeError(f"本地 ASR 子进程超时 (>{int(timeout_sec)}s)")
+                if stall_timeout > 0:
+                    with progress_lock:
+                        idle_s = now - progress_state["last_mono"]
+                        stuck_pct = int(progress_state["pct"])
+                    if idle_s >= stall_timeout:
+                        _terminate_proc_group(proc)
+                        pct_hint = f"，停滞在 {stuck_pct}%" if stuck_pct >= 0 else "，尚未产出进度"
+                        raise RuntimeError(f"本地 ASR 进度停滞超时（>{int(stall_timeout)}s 无进展{pct_hint}）")
 
         t_out.join(timeout=3.0)
         t_err.join(timeout=3.0)
@@ -578,6 +607,7 @@ def _install_worker_progress_tqdm(transcribe_mod: Any) -> None:
             self.disable = bool(kwargs.get("disable", False))
             self.n = 0.0
             self._last_pct = -1
+            self._last_n = -1.0
             self._last_emit = 0.0
 
         def __enter__(self) -> "_SilentFrameProgressBar":
@@ -595,8 +625,10 @@ def _install_worker_progress_tqdm(transcribe_mod: Any) -> None:
             now = time.monotonic()
             hit_milestone = (pct // 20) > max(0, self._last_pct // 20) and pct >= 20
             first_tick = self._last_pct < 0 and pct >= 1
-            if hit_milestone or first_tick or (pct >= self._last_pct + 2 and (now - self._last_emit) >= 2.0):
+            heartbeat_advance = self.n > self._last_n and (now - self._last_emit) >= 30.0
+            if hit_milestone or first_tick or heartbeat_advance or (pct >= self._last_pct + 2 and (now - self._last_emit) >= 2.0):
                 self._last_pct = pct
+                self._last_n = self.n
                 self._last_emit = now
                 if hit_milestone:
                     try:
