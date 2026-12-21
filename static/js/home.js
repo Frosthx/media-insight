@@ -28,6 +28,16 @@ const batchState = {
   busy: false,
 };
 
+let activeQueueExpanded = false;
+
+function orderActiveTasks(tasks) {
+  const running = tasks.filter((t) => t.status !== "QUEUED");
+  running.sort((a, b) => String(a.started_at || a.created_at || "").localeCompare(String(b.started_at || b.created_at || "")));
+  const rawQueued = tasks.filter((t) => t.status === "QUEUED");
+  const queued = state.sort === "oldest" ? rawQueued : rawQueued.slice().reverse();
+  return { running, queued };
+}
+
 function fmtCardDate(iso) {
   if (!iso) return "";
   const now = new Date();
@@ -56,6 +66,10 @@ function activeHomeViewKey() {
 function visibleGridTasks() {
   const viewKey = activeHomeViewKey();
   const activeTasks = state.tasks.filter((t) => ACTIVE_SET.has(t.status));
+  if (viewKey === "active") {
+    const { running, queued } = orderActiveTasks(activeTasks);
+    return [...running, ...queued];
+  }
   const showActiveStrip = viewKey === "all" && activeTasks.length > 0;
   return showActiveStrip
     ? state.tasks.filter((t) => !ACTIVE_SET.has(t.status))
@@ -311,44 +325,102 @@ export function patchHomeElapsed() {
   }
 }
 
+function renderActiveRowHtml(t, queueIndex = null) {
+  const sec = liveElapsedSec(t);
+  const elapsed = sec > 0 ? `${sec}s` : "";
+  const badge =
+    t.status === "TRANSCRIBING" && t.progress_detail && String(t.progress_detail).includes("%")
+      ? `<span class="badge st-run">${esc(t.progress_detail)}</span>`
+      : badgeHtml(t.status);
+  const idxHtml = queueIndex !== null ? `<span class="home-queue-idx">#${queueIndex}</span>` : "";
+  return `
+    <button type="button" class="home-active-row ${t.status === "QUEUED" ? "is-queued" : ""}" data-task-id="${esc(t.task_id)}">
+      ${idxHtml}
+      ${badge}
+      <span class="home-active-name">${esc(t.title || t.bvid || t.source)}</span>
+      ${t.author ? `<span class="home-active-author-txt">${esc(t.author)}</span>` : ""}
+      ${elapsed ? `<span class="home-active-elapsed" data-home-elapsed-id="${esc(t.task_id)}">${esc(elapsed)}</span>` : ""}
+    </button>`;
+}
+
 function renderActiveQueueStrip(activeTasks, showStrip) {
   const strip = $("homeActiveStrip");
   if (!strip) return;
   if (!showStrip || !activeTasks.length) {
+    activeQueueExpanded = false;
     strip.style.display = "none";
     strip.innerHTML = "";
     return;
   }
+
+  const prevScrollEl = strip.querySelector(".home-queued-scroll");
+  const prevScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
+
+  const { running, queued } = orderActiveTasks(activeTasks);
+  if (!queued.length) activeQueueExpanded = false;
+
+  const titleLabel =
+    running.length > 0
+      ? `正在执行 (${running.length})`
+      : `等待执行 (${queued.length})`;
+
+  const runningHtml = running.length
+    ? `<div class="home-active-list">${running.map((t) => renderActiveRowHtml(t, null)).join("")}</div>`
+    : "";
+
+  const queuedSectionHtml = queued.length
+    ? `
+      <div class="home-queued-wrap">
+        <div class="home-queued-bar">
+          <button type="button" class="home-queued-toggle" id="btnToggleQueuedList" aria-expanded="${activeQueueExpanded ? "true" : "false"}">
+            <span>另有 <b>${queued.length}</b> 条排队中（按执行顺序）</span>
+            <span class="home-queued-arrow">${activeQueueExpanded ? "收起 ▴" : "展开队列 ▾"}</span>
+          </button>
+          <button type="button" class="link-btn" id="btnGoActiveTab">前往进行中 →</button>
+        </div>
+        ${activeQueueExpanded
+          ? `<div class="home-queued-scroll">${queued.map((t, i) => renderActiveRowHtml(t, i + 1)).join("")}</div>`
+          : ""}
+      </div>`
+    : "";
+
   strip.style.display = "block";
   strip.innerHTML = `
     <div class="home-active-hdr">
-      <span class="home-active-title"><i class="live-dot"></i>正在执行的任务 (${activeTasks.length})</span>
+      <span class="home-active-title"><i class="live-dot"></i>${titleLabel}</span>
       <span class="home-active-tip">点击可查看实时日志</span>
     </div>
-    <div class="home-active-list">
-      ${activeTasks
-        .map((t) => {
-          const sec = liveElapsedSec(t);
-          const elapsed = sec > 0 ? `${sec}s` : "";
-          const badge =
-            t.status === "TRANSCRIBING" && t.progress_detail && String(t.progress_detail).includes("%")
-              ? `<span class="badge st-run">${esc(t.progress_detail)}</span>`
-              : badgeHtml(t.status);
-          return `
-            <button type="button" class="home-active-row" data-task-id="${esc(t.task_id)}">
-              ${badge}
-              <span class="home-active-name">${esc(t.title || t.bvid || t.source)}</span>
-              ${t.author ? `<span class="home-active-author-txt">${esc(t.author)}</span>` : ""}
-              <span class="home-active-elapsed" data-home-elapsed-id="${esc(t.task_id)}">${esc(elapsed)}</span>
-            </button>`;
-        })
-        .join("")}
-    </div>`;
+    ${runningHtml}
+    ${queuedSectionHtml}`;
+
+  if (activeQueueExpanded && prevScrollTop > 0) {
+    const nextScrollEl = strip.querySelector(".home-queued-scroll");
+    if (nextScrollEl) nextScrollEl.scrollTop = prevScrollTop;
+  }
+
   strip.querySelectorAll("[data-task-id]").forEach((row) => {
     row.onclick = () => {
       if (homeCallbacks.onOpenTask) homeCallbacks.onOpenTask(row.dataset.taskId);
     };
   });
+
+  const toggleBtn = $("btnToggleQueuedList");
+  if (toggleBtn) {
+    toggleBtn.onclick = () => {
+      activeQueueExpanded = !activeQueueExpanded;
+      renderHomeGrid(true);
+    };
+  }
+
+  const goActiveBtn = $("btnGoActiveTab");
+  if (goActiveBtn) {
+    goActiveBtn.onclick = () => {
+      state.statusFilter = "ACTIVE";
+      state.readStateFilter = "";
+      state.minScore = "";
+      if (homeCallbacks.onFiltersChanged) homeCallbacks.onFiltersChanged();
+    };
+  }
 }
 
 function renderReportCard(t) {
@@ -472,6 +544,8 @@ export function renderHomeGrid(force = false) {
     batchSig +
     "|" +
     (showActiveStrip ? "1" : "0") +
+    "|" +
+    (activeQueueExpanded ? "Q1" : "Q0") +
     "|" +
     state.tasks
       .map(
